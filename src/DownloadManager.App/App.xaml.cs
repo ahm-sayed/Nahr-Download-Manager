@@ -25,6 +25,10 @@ public partial class App : Application
     private const int SwShow = 5;
     private const int SwRestore = 9;
     private const int DwmwaCloaked = 14;
+    private const int DwmwaUseImmersiveDarkMode = 20;
+    private const int DwmwaBorderColor = 34;
+    private const int DwmwaCaptionColor = 35;
+    private const int DwmwaTextColor = 36;
     private const int UoiName = 2;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -63,6 +67,9 @@ public partial class App : Application
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
@@ -343,7 +350,12 @@ public partial class App : Application
             _window.Closing += OnWindowClosing;
             _window.StateChanged += OnWindowStateChanged;
             _window.IsVisibleChanged += (_, _) => LogWindowState("IsVisibleChanged");
-            _window.Loaded += (_, _) => LogWindowState("Loaded");
+            _window.SourceInitialized += (_, _) => ApplyWindowChromeTheme(_window, _viewModel.Theme);
+            _window.Loaded += (_, _) =>
+            {
+                ApplyWindowChromeTheme(_window, _viewModel.Theme);
+                LogWindowState("Loaded");
+            };
             _window.ContentRendered += (_, _) => LogWindowState("ContentRendered");
 
             if (!startMinimized)
@@ -449,6 +461,7 @@ public partial class App : Application
         }
 
         var win = new DownloadWindow(session);
+        win.SourceInitialized += (_, _) => ApplyWindowChromeTheme(win, _viewModel?.Theme ?? AppSettings.Light);
         _downloadWindows.Add(win);
         win.Closed += (_, _) => _downloadWindows.Remove(win);
         win.BringToFront();
@@ -668,6 +681,35 @@ public partial class App : Application
     {
         var name = theme == AppSettings.Dark ? "Dark" : "Light";
         Resources.MergedDictionaries[0] = new ResourceDictionary { Source = new Uri($"Themes/{name}.xaml", UriKind.Relative) };
+
+        if (_window is not null) ApplyWindowChromeTheme(_window, theme);
+        foreach (var win in _downloadWindows) ApplyWindowChromeTheme(win, theme);
+    }
+
+    /// <summary>Syncs the native Windows 11 title bar, caption text, and border tint with Nahr's Light/Dark theme.</summary>
+    private static void ApplyWindowChromeTheme(Window window, string theme)
+    {
+        try
+        {
+            var hwnd = new WindowInteropHelper(window).Handle;
+            if (hwnd == IntPtr.Zero) return;
+
+            var isDark = theme == AppSettings.Dark;
+            int darkFlag = isDark ? 1 : 0;
+            _ = DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkMode, ref darkFlag, sizeof(int));
+
+            // Win32 COLORREF is 0x00BBGGRR
+            int captionColor = isDark ? 0x002E180C : 0x00FFF5EA; // Dark: #0C182E, Light: #EAF5FF
+            int textColor    = isDark ? 0x00FCFAF8 : 0x002A170F; // Dark: #F8FAFC, Light: #0F172A
+            int borderColor  = isDark ? 0x007A4C2E : 0x00E8CEB6; // Dark: #2E4C7A, Light: #B6CEE8
+            _ = DwmSetWindowAttribute(hwnd, DwmwaCaptionColor, ref captionColor, sizeof(int));
+            _ = DwmSetWindowAttribute(hwnd, DwmwaTextColor, ref textColor, sizeof(int));
+            _ = DwmSetWindowAttribute(hwnd, DwmwaBorderColor, ref borderColor, sizeof(int));
+        }
+        catch
+        {
+            // Older Windows 10 builds ignore Win11 DWM caption attributes harmlessly.
+        }
     }
 
     protected override void OnExit(ExitEventArgs e)

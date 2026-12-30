@@ -24,30 +24,30 @@
         <!-- ============================ Compact Pill Mode ============================ -->
         <!-- Shadow is isolated on a sibling Border behind the content so WPF never rasterizes
              the foreground logo, border, or text through a low-DPI Effect bitmap cache. -->
-        <Grid x:Name="ExpandedCard" Width="276" Cursor="SizeAll">
-            <Border CornerRadius="16" Background="{DynamicResource SurfaceBrush}" IsHitTestVisible="False">
+        <Grid x:Name="ExpandedCard" Width="288" Cursor="SizeAll">
+            <Border CornerRadius="17" Background="{DynamicResource SurfaceBrush}" IsHitTestVisible="False">
                 <Border.Effect>
-                    <DropShadowEffect ShadowDepth="3" BlurRadius="14" Opacity="0.24" Color="#000000"/>
+                    <DropShadowEffect ShadowDepth="4" BlurRadius="18" Opacity="0.32" Color="#0EA5E9"/>
                 </Border.Effect>
             </Border>
 
-            <Border CornerRadius="16" Padding="12,10"
+            <Border CornerRadius="17" Padding="13,11"
                     Background="{DynamicResource SurfaceBrush}"
-                    BorderBrush="{DynamicResource AccentBrush}" BorderThickness="1.5">
+                    BorderBrush="{DynamicResource AccentGradientBrush}" BorderThickness="1.75">
                 <Grid>
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="42"/>
+                        <ColumnDefinition Width="44"/>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
 
                     <!-- Nahr Icon (rendered directly at native HiDPI resolution) -->
-                    <Image Grid.Column="0" Source="pack://application:,,,/Assets/logo.png" Width="36" Height="36"
+                    <Image Grid.Column="0" Source="pack://application:,,,/Assets/logo.png" Width="38" Height="38"
                            RenderOptions.BitmapScalingMode="HighQuality" SnapsToDevicePixels="True"
                            VerticalAlignment="Center" HorizontalAlignment="Left"/>
 
                     <!-- Live Progress & Speed -->
-                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="4,0,8,0">
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="5,0,8,0">
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
@@ -59,16 +59,18 @@
                                        Foreground="{DynamicResource AccentBrush}" Margin="8,0,0,0"/>
                         </Grid>
 
-                        <ProgressBar Style="{StaticResource NahrProgressBar}" Height="5" Margin="0,5,0,4"
-                                     Value="{Binding FloatingPercent, Mode=OneWay}"/>
+                        <ProgressBar Style="{StaticResource NahrProgressBar}" Height="6" Margin="0,5.5,0,4.5"
+                                     Value="{Binding FloatingPercent, Mode=OneWay}"
+                                     Tag="{Binding HasFloatingTracker}"/>
 
-                        <TextBlock Text="{Binding TotalSpeedText}" FontSize="11" FontWeight="SemiBold"
-                                   Foreground="{DynamicResource TextSecondary}"/>
+                        <TextBlock Text="{Binding TotalSpeedText}" FontSize="11.5" FontWeight="Bold"
+                                   Foreground="{DynamicResource KpiSpeedValueFg}"/>
                     </StackPanel>
 
                     <!-- Quick Open & Collapse to Mini Icon -->
                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                         <Button Style="{StaticResource IconButton}" Width="28" Height="28" FontSize="12"
+                                Foreground="{DynamicResource AccentBrush}"
                                 Content="&#xE8A7;" Command="{Binding OpenActiveProgressCommand}"
                                 ToolTip="{Binding [act_progress_win], Source={StaticResource Loc}}"/>
                         <Button Style="{StaticResource IconButton}" Width="28" Height="28" FontSize="11"
@@ -80,24 +82,22 @@
         </Grid>
 
         <!-- ============================ Mini Floating Icon Badge Mode ============================ -->
-        <!-- Shadow sits behind the crisp vector ring, HiDPI logo, and percentage pill so everything
-             renders razor-sharp on 100%-200% Windows scaling with zero Effect blur. -->
-        <Grid x:Name="MiniBadge" Width="64" Height="64" Visibility="Collapsed"
+        <Grid x:Name="MiniBadge" Width="66" Height="66" Visibility="Collapsed"
               Cursor="Hand" ToolTip="{Binding FloatingTitleText}">
-            <Border CornerRadius="32" Background="{DynamicResource SurfaceBrush}" IsHitTestVisible="False">
+            <Border CornerRadius="33" Background="{DynamicResource SurfaceBrush}" IsHitTestVisible="False">
                 <Border.Effect>
-                    <DropShadowEffect ShadowDepth="3" BlurRadius="12" Opacity="0.28" Color="#000000"/>
+                    <DropShadowEffect ShadowDepth="3" BlurRadius="16" Opacity="0.34" Color="#0EA5E9"/>
                 </Border.Effect>
             </Border>
 
-            <Border CornerRadius="32"
+            <Border CornerRadius="33"
                     Background="{DynamicResource SurfaceBrush}"
-                    BorderBrush="{DynamicResource AccentBrush}" BorderThickness="2">
+                    BorderBrush="{DynamicResource AccentGradientBrush}" BorderThickness="2">
                 <Grid>
-                    <Image Source="pack://application:,,,/Assets/logo.png" Width="36" Height="36"
+                    <Image Source="pack://application:,,,/Assets/logo.png" Width="38" Height="38"
                            RenderOptions.BitmapScalingMode="HighQuality" SnapsToDevicePixels="True"
                            HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,5,0,0"/>
-                    <Border Background="{DynamicResource AccentBrush}" CornerRadius="9" Padding="7,1.5"
+                    <Border Background="{DynamicResource AccentGradientBrush}" CornerRadius="9" Padding="7,1.5"
                             HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,4">
                         <TextBlock Text="{Binding FloatingPercentText}" FontSize="10.5" FontWeight="Bold"
                                    Foreground="#FFFFFF"/>

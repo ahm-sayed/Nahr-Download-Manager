@@ -5,61 +5,139 @@
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body {
-      width: 315px;
-      font-family: "Segoe UI", system-ui, sans-serif;
+      width: 326px;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
       font-size: 13px;
       color: #0f172a;
-      background: #ffffff;
-      padding: 15px;
+      background: linear-gradient(160deg, #eaf5ff 0%, #f5f9ff 55%, #eef2ff 100%);
+      padding: 0;
+    }
+    .hero {
+      background: linear-gradient(135deg, #06b6d4 0%, #0ea5e9 40%, #2563eb 78%, #4f46e5 100%);
+      padding: 15px 16px 14px;
+      color: #ffffff;
+      position: relative;
+      overflow: hidden;
+    }
+    .hero::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(circle at 85% 15%, rgba(255,255,255,0.22), transparent 55%);
+      pointer-events: none;
     }
     .header {
       display: flex;
       align-items: center;
-      gap: 10px;
-      margin-bottom: 12px;
+      gap: 11px;
+      position: relative;
+      z-index: 1;
     }
-    .title { font-size: 16px; font-weight: 700; }
-    .subtitle { font-size: 11px; color: #64748b; }
+    .logo-tile {
+      width: 42px;
+      height: 42px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.18);
+      border: 1px solid rgba(255, 255, 255, 0.34);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      box-shadow: 0 4px 12px rgba(7, 17, 34, 0.18);
+    }
+    .logo-tile img {
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      display: block;
+    }
+    .title {
+      font-size: 17px;
+      font-weight: 800;
+      letter-spacing: -0.01em;
+      line-height: 1.15;
+    }
+    .subtitle {
+      font-size: 11px;
+      color: rgba(224, 242, 254, 0.94);
+      margin-top: 2px;
+      font-weight: 500;
+    }
+    .content {
+      padding: 14px 15px 15px;
+    }
     .status-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 9px 12px;
-      border-radius: 9px;
-      background: #f1f5f9;
-      margin-bottom: 10px;
-      font-weight: 500;
+      padding: 10px 13px;
+      border-radius: 11px;
+      background: #ffffff;
+      border: 1px solid #d8e6f6;
+      box-shadow: 0 2px 8px rgba(2, 132, 199, 0.06);
+      margin-bottom: 11px;
+      font-weight: 600;
+      font-size: 12.5px;
+      color: #0f172a;
     }
     .status-dot {
-      width: 8px; height: 8px;
+      width: 9px;
+      height: 9px;
       border-radius: 50%;
       display: inline-block;
       margin-right: 8px;
+      vertical-align: middle;
     }
-    .dot-ok { background: #10b981; }
-    .dot-err { background: #ef4444; }
-    .dot-off { background: #94a3b8; }
+    .dot-ok {
+      background: #10b981;
+      box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22);
+      animation: nahrPulse 2.2s ease-in-out infinite;
+    }
+    .dot-err {
+      background: #f43f5e;
+      box-shadow: 0 0 0 3px rgba(244, 63, 94, 0.2);
+    }
+    .dot-off {
+      background: #94a3b8;
+    }
+    @keyframes nahrPulse {
+      0%, 100% { box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.25); }
+      50% { box-shadow: 0 0 0 5px rgba(16, 185, 129, 0.08); }
+    }
     .btn {
-      padding: 8.5px 12px;
+      padding: 9.5px 13px;
       border: none;
-      border-radius: 8px;
+      border-radius: 10px;
       font-size: 12.5px;
       font-weight: 600;
       cursor: pointer;
       width: 100%;
-      transition: filter 0.15s, background 0.15s;
+      transition: transform 0.12s ease, filter 0.15s ease, background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
       margin-bottom: 8px;
     }
+    .btn:active {
+      transform: translateY(1px);
+    }
     .btn-primary {
-      background: linear-gradient(135deg, #2563eb, #3b82f6);
-      color: #fff;
+      background: linear-gradient(135deg, #06b6d4 0%, #0ea5e9 45%, #2563eb 100%);
+      color: #ffffff;
+      box-shadow: 0 4px 12px rgba(14, 165, 233, 0.3);
     }
-    .btn-primary:hover { filter: brightness(1.08); }
+    .btn-primary:hover {
+      filter: brightness(1.07);
+      box-shadow: 0 5px 15px rgba(14, 165, 233, 0.38);
+    }
     .btn-secondary {
-      background: #e2e8f0;
-      color: #334155;
+      background: #ffffff;
+      color: #1e3a5f;
+      border: 1px solid #d4e4f7;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
     }
-    .btn-secondary:hover { background: #cbd5e1; }
+    .btn-secondary:hover {
+      background: #eaf4ff;
+      border-color: #60a5fa;
+      color: #0369a1;
+    }
     .btn-row {
       display: flex;
       gap: 8px;
@@ -70,27 +148,33 @@
       flex: 1;
     }
     .btn-audio {
-      background: linear-gradient(135deg, #0d9488, #14b8a6);
-      color: #fff;
+      background: linear-gradient(135deg, #10b981 0%, #0d9488 100%);
+      color: #ffffff;
+      box-shadow: 0 4px 12px rgba(16, 185, 129, 0.28);
     }
-    .btn-audio:hover { filter: brightness(1.08); }
+    .btn-audio:hover {
+      filter: brightness(1.07);
+      box-shadow: 0 5px 15px rgba(16, 185, 129, 0.36);
+    }
     .quality-list {
       display: none;
       flex-direction: column;
-      gap: 4px;
-      max-height: 175px;
+      gap: 5px;
+      max-height: 180px;
       overflow-y: auto;
       margin-bottom: 10px;
-      padding: 6px;
-      border-radius: 9px;
-      background: #f8fafc;
-      border: 1px solid #e2e8f0;
+      padding: 8px;
+      border-radius: 11px;
+      background: #ffffff;
+      border: 1px solid #d8e6f6;
+      box-shadow: 0 2px 8px rgba(2, 132, 199, 0.06);
     }
     .quality-hdr {
       font-size: 10.5px;
       font-weight: 700;
       text-transform: uppercase;
-      color: #64748b;
+      letter-spacing: 0.04em;
+      color: #0284c7;
       padding: 2px 4px 4px;
     }
     .q-btn {
@@ -98,65 +182,73 @@
       align-items: center;
       gap: 8px;
       width: 100%;
-      padding: 6px 8px;
-      border: 1px solid #e2e8f0;
-      border-radius: 6px;
-      background: #ffffff;
+      padding: 7px 9px;
+      border: 1px solid #e2eefb;
+      border-radius: 8px;
+      background: #f8fbff;
       color: #0f172a;
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
       text-align: left;
+      transition: background 0.14s, border-color 0.14s, color 0.14s;
     }
     .q-btn:hover {
-      background: #eff6ff;
-      border-color: #3b82f6;
-      color: #1d4ed8;
+      background: #e0f2fe;
+      border-color: #38bdf8;
+      color: #0369a1;
     }
     .q-badge {
-      padding: 1.5px 6px;
-      border-radius: 4px;
-      background: #dbeafe;
-      color: #1d4ed8;
-      font-size: 10.5px;
+      padding: 2px 6.5px;
+      border-radius: 5px;
+      background: linear-gradient(135deg, #06b6d4, #2563eb);
+      color: #ffffff;
+      font-size: 10px;
       font-weight: 700;
+      letter-spacing: 0.02em;
     }
     .hint {
-      margin-top: 4px;
+      margin-top: 6px;
       text-align: center;
-      color: #64748b;
+      color: #5b718f;
       font-size: 11px;
-      line-height: 1.4;
+      line-height: 1.45;
     }
   </style>
 </head>
 <body>
-  <div class="header">
-    <img src="icons/icon128.png" width="36" height="36" alt="Nahr" style="border-radius:10px;" />
-    <div>
-      <div class="title">Nahr</div>
-      <div class="subtitle">Download &amp; Media Manager</div>
+  <div class="hero">
+    <div class="header">
+      <div class="logo-tile">
+        <img src="icons/icon128.png" width="34" height="34" alt="Nahr" />
+      </div>
+      <div>
+        <div class="title">Nahr</div>
+        <div class="subtitle">Download &amp; Media Manager</div>
+      </div>
     </div>
   </div>
 
-  <div class="status-row">
-    <div>
-      <span class="status-dot" id="statusDot"></span>
-      <span id="statusText">Checking…</span>
+  <div class="content">
+    <div class="status-row">
+      <div>
+        <span class="status-dot" id="statusDot"></span>
+        <span id="statusText">Checking…</span>
+      </div>
     </div>
+
+    <div class="quality-list" id="qualityList"></div>
+
+    <div class="btn-row" id="grabRow" style="display:none;">
+      <button class="btn btn-primary" id="grabMediaBtn">⬇ Video</button>
+      <button class="btn btn-audio" id="grabAudioBtn">♪ Audio (MP3)</button>
+    </div>
+    <button class="btn btn-secondary" id="siteModeBtn" style="display:none;"></button>
+    <button class="btn btn-secondary" id="bypassBtn">Allow Browser Download (30s)</button>
+    <button class="btn btn-secondary" id="toggleBtn">Loading…</button>
+
+    <div class="hint">Hold Alt while clicking a link—or use "Allow Browser Download (30s)"—to let Chrome download protected files directly.</div>
   </div>
-
-  <div class="quality-list" id="qualityList"></div>
-
-  <div class="btn-row" id="grabRow" style="display:none;">
-    <button class="btn btn-primary" id="grabMediaBtn">⬇ Video</button>
-    <button class="btn btn-audio" id="grabAudioBtn">♪ Audio (MP3)</button>
-  </div>
-  <button class="btn btn-secondary" id="siteModeBtn" style="display:none;"></button>
-  <button class="btn btn-secondary" id="bypassBtn">Allow Browser Download (30s)</button>
-  <button class="btn btn-secondary" id="toggleBtn">Loading…</button>
-
-  <div class="hint">Hold Alt while clicking a link—or use "Allow Browser Download (30s)"—to let Chrome download protected files directly.</div>
 
   <script src="popup.js"></script>
 </body>

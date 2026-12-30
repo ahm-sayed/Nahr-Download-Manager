@@ -214,24 +214,26 @@
         position: fixed;
         display: none;
         align-items: center;
-        height: 24px;
-        background: linear-gradient(180deg, rgba(24, 34, 52, 0.94) 0%, rgba(15, 23, 42, 0.98) 100%);
-        border: 1px solid rgba(56, 189, 248, 0.55);
-        border-radius: 5px;
-        box-shadow: 0 3px 10px rgba(0, 0, 0, 0.42);
+        height: 26px;
+        background: linear-gradient(135deg, rgba(12, 26, 48, 0.94) 0%, rgba(16, 36, 68, 0.96) 100%);
+        border: 1px solid rgba(34, 211, 238, 0.65);
+        border-radius: 7px;
+        box-shadow: 0 4px 14px rgba(6, 182, 212, 0.25), 0 3px 10px rgba(0, 0, 0, 0.42);
+        backdrop-filter: blur(8px);
         font-family: "Segoe UI", Tahoma, sans-serif;
         font-size: 11px;
         color: #f8fafc;
         pointer-events: auto;
         user-select: none;
         direction: ltr;
-        opacity: 0.88;
-        transition: opacity 0.15s ease;
+        opacity: 0.92;
+        transition: opacity 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
         overflow: hidden;
       }
       .idm-bar:hover, .idm-bar.menu-open {
         opacity: 1;
-        border-color: rgba(56, 189, 248, 0.95);
+        border-color: rgba(56, 189, 248, 0.98);
+        box-shadow: 0 5px 18px rgba(14, 165, 233, 0.38), 0 3px 10px rgba(0, 0, 0, 0.46);
       }
       .idm-bar.visible {
         display: inline-flex;
@@ -252,14 +254,14 @@
         white-space: nowrap;
       }
       .idm-action:hover, .idm-action.active {
-        background: rgba(37, 99, 235, 0.65);
+        background: linear-gradient(135deg, rgba(6, 182, 212, 0.72), rgba(37, 99, 235, 0.78));
       }
       .idm-audio {
-        color: #7dd3fc;
+        color: #67e8f9;
         padding: 0 6px;
       }
       .idm-audio:hover, .idm-audio.active {
-        background: rgba(14, 165, 233, 0.5);
+        background: linear-gradient(135deg, rgba(16, 185, 129, 0.72), rgba(13, 148, 136, 0.78));
         color: #ffffff;
       }
       .idm-pl {
@@ -303,13 +305,14 @@
         position: fixed;
         display: none;
         flex-direction: column;
-        min-width: 230px;
-        max-width: 310px;
-        background: rgba(15, 23, 42, 0.97);
-        border: 1px solid rgba(56, 189, 248, 0.6);
-        border-radius: 7px;
-        box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
-        padding: 4px;
+        min-width: 236px;
+        max-width: 315px;
+        background: rgba(11, 22, 44, 0.96);
+        border: 1px solid rgba(56, 189, 248, 0.65);
+        border-radius: 9px;
+        box-shadow: 0 12px 30px rgba(6, 182, 212, 0.2), 0 10px 26px rgba(0, 0, 0, 0.55);
+        backdrop-filter: blur(10px);
+        padding: 5px;
         pointer-events: auto;
         user-select: none;
         direction: ltr;

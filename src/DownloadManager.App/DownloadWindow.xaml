@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="{Binding WindowTitle}"
         Icon="pack://application:,,,/Assets/nahr.ico"
-        Width="590" MinWidth="520" SizeToContent="Height"
+        Width="610" MinWidth="540" SizeToContent="Height"
         WindowStartupLocation="CenterScreen"
         Background="{DynamicResource WindowBackground}"
         Foreground="{DynamicResource TextPrimary}"
@@ -18,38 +18,52 @@
     <Grid>
         <Grid>
             <!-- ============================ Stage 1: Pre-Download ("Download File Info") ============================ -->
-            <StackPanel Margin="22,18,22,20"
+            <StackPanel Margin="22,18,22,22"
                         Visibility="{Binding IsPreDownload, Converter={StaticResource BoolToVis}}">
 
-                <!-- Hero Summary Card -->
-                <Border Background="{DynamicResource HeroCardBrush}" BorderBrush="{DynamicResource BorderSoft}"
-                        BorderThickness="1" CornerRadius="12" Padding="14,12" Margin="0,0,0,14">
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="52"/>
-                            <ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
+                <!-- Radiant River Hero Summary Banner -->
+                <Grid Margin="0,0,0,16">
+                    <Border CornerRadius="14" Background="{DynamicResource HeroCardBrush}" IsHitTestVisible="False">
+                        <Border.Effect>
+                            <DropShadowEffect ShadowDepth="3" BlurRadius="14" Opacity="0.25" Color="#0EA5E9"/>
+                        </Border.Effect>
+                    </Border>
+                    <Border Background="{DynamicResource HeroCardBrush}" BorderBrush="{DynamicResource HeroBorderBrush}"
+                            BorderThickness="1" CornerRadius="14" Padding="15,13">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="56"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
 
-                        <Image Grid.Column="0" Source="pack://application:,,,/Assets/logo.png" Width="40" Height="40"
-                               RenderOptions.BitmapScalingMode="HighQuality" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                            <Border Grid.Column="0" Width="46" Height="46" CornerRadius="12"
+                                    Background="{DynamicResource HeroLogoTileBrush}"
+                                    BorderBrush="#35FFFFFF" BorderThickness="1"
+                                    VerticalAlignment="Center" HorizontalAlignment="Left">
+                                <Image Source="pack://application:,,,/Assets/logo.png" Width="38" Height="38"
+                                       RenderOptions.BitmapScalingMode="HighQuality"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
 
-                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                            <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
-                                <Border Background="{DynamicResource SelectedBrush}" CornerRadius="7" Padding="8,2" Margin="0,0,8,0">
-                                    <TextBlock Text="{Binding CategoryText}" FontSize="11" FontWeight="SemiBold"
-                                               Foreground="{DynamicResource AccentBrush}"/>
-                                </Border>
-                                <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderSoft}"
-                                        BorderThickness="1" CornerRadius="7" Padding="8,2">
-                                    <TextBlock Text="{Binding SizeText}" FontSize="11" FontWeight="SemiBold"
-                                               Foreground="{DynamicResource TextPrimary}"/>
-                                </Border>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,5">
+                                    <Border Background="#30FFFFFF" BorderBrush="#40FFFFFF" BorderThickness="1"
+                                            CornerRadius="8" Padding="9,2.5" Margin="0,0,8,0">
+                                        <TextBlock Text="{Binding CategoryText}" FontSize="11" FontWeight="Bold"
+                                                   Foreground="#FFFFFF"/>
+                                    </Border>
+                                    <Border Background="#22000000" BorderBrush="#30FFFFFF"
+                                            BorderThickness="1" CornerRadius="8" Padding="9,2.5">
+                                        <TextBlock Text="{Binding SizeText}" FontSize="11" FontWeight="SemiBold"
+                                                   Foreground="#FFFFFF"/>
+                                    </Border>
+                                </StackPanel>
+                                <TextBlock Text="{Binding Url}" Foreground="{DynamicResource HeroSubtitleBrush}" FontSize="11.5"
+                                           TextTrimming="CharacterEllipsis" ToolTip="{Binding Url}"/>
                             </StackPanel>
-                            <TextBlock Text="{Binding Url}" Style="{StaticResource SecondaryText}" FontSize="11.5"
-                                       TextTrimming="CharacterEllipsis" ToolTip="{Binding Url}"/>
-                        </StackPanel>
-                    </Grid>
-                </Border>
+                        </Grid>
+                    </Border>
+                </Grid>
 
                 <!-- Video vs Audio Mode Switcher -->
                 <Grid Margin="0,0,0,12"
@@ -80,13 +94,13 @@
                 <!-- Quality / Format Selector -->
                 <StackPanel Margin="0,0,0,12"
                             Visibility="{Binding HasQualities, Converter={StaticResource BoolToVis}}">
-                    <Grid Margin="0,0,0,5">
+                    <Grid Margin="0,0,0,6">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <TextBlock FontWeight="SemiBold" Text="{Binding [yt_quality], Source={StaticResource Loc}}"/>
-                        <TextBlock Grid.Column="1" Text="{Binding ActionStatusText}" FontSize="11"
+                        <TextBlock Grid.Column="1" Text="{Binding ActionStatusText}" FontSize="11.5" FontWeight="SemiBold"
                                    Foreground="{DynamicResource AccentBrush}"
                                    Visibility="{Binding HasActionStatus, Converter={StaticResource BoolToVis}}"/>
                     </Grid>
@@ -96,16 +110,15 @@
                               DisplayMemberPath="Label"/>
                 </StackPanel>
 
-                <!-- Playlist Video Picker (only visible when downloading a YouTube Playlist) -->
+                <!-- Playlist Video Picker -->
                 <Border Margin="0,0,0,12" Background="{DynamicResource SurfaceBrush}"
                         BorderBrush="{DynamicResource BorderSoft}" BorderThickness="1"
-                        CornerRadius="10" ClipToBounds="True"
+                        CornerRadius="12" ClipToBounds="True"
                         Visibility="{Binding HasPlaylistEntries, Converter={StaticResource BoolToVis}}">
                     <StackPanel>
-                        <!-- Header: Select All + Selected Count Badge -->
-                        <Border Background="{DynamicResource SurfaceAltBrush}"
+                        <Border Background="{DynamicResource TableHeaderBackground}"
                                 BorderBrush="{DynamicResource BorderSoft}" BorderThickness="0,0,0,1"
-                                Padding="10,7">
+                                Padding="11,8">
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
@@ -115,22 +128,21 @@
                                           IsChecked="{Binding IsAllPlaylistSelected, Mode=TwoWay}"
                                           Content="{Binding [pl_select_all], Source={StaticResource Loc}}"
                                           FontSize="12" FontWeight="SemiBold"/>
-                                <Border Grid.Column="1" Background="{DynamicResource SelectedBrush}"
-                                        CornerRadius="7" Padding="8,2" VerticalAlignment="Center">
+                                <Border Grid.Column="1" Background="{DynamicResource AccentGradientBrush}"
+                                        CornerRadius="8" Padding="9,2.5" VerticalAlignment="Center">
                                     <TextBlock Text="{Binding PlaylistSelectionSummaryText}"
                                                FontSize="11" FontWeight="SemiBold"
-                                               Foreground="{DynamicResource AccentBrush}"/>
+                                               Foreground="#FFFFFF"/>
                                 </Border>
                             </Grid>
                         </Border>
 
-                        <!-- Scrollable Video Checklist -->
                         <ScrollViewer MaxHeight="205" VerticalScrollBarVisibility="Auto">
                             <ItemsControl ItemsSource="{Binding PlaylistEntries}">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
                                         <Border BorderBrush="{DynamicResource BorderSoft}"
-                                                BorderThickness="0,0,0,1" Padding="10,5">
+                                                BorderThickness="0,0,0,1" Padding="11,6">
                                             <Grid>
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="26"/>
@@ -199,7 +211,7 @@
                     <Button Grid.Column="2" Style="{StaticResource SubtleButton}" Margin="0,0,8,0"
                             Command="{Binding DownloadLaterCommand}"
                             Content="{Binding [dl_later_btn], Source={StaticResource Loc}}"/>
-                    <Button Grid.Column="3" Style="{StaticResource AccentButton}" Padding="20,9"
+                    <Button Grid.Column="3" Style="{StaticResource AccentButton}" Padding="22,10"
                             Command="{Binding StartDownloadCommand}">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Style="{StaticResource IconText}" Text="&#xE896;" Margin="0,0,8,0"/>
@@ -209,57 +221,72 @@
                 </Grid>
             </StackPanel>
 
-            <!-- ============================ Stage 2: IDM-Style Multi-Tab Download Progress Window ============================ -->
-            <StackPanel Margin="16,12,16,16"
+            <!-- ============================ Stage 2: Vibrant Modern Download Progress Window ============================ -->
+            <StackPanel Margin="20,16,20,18"
                         Visibility="{Binding IsProgressMode, Converter={StaticResource BoolToVis}}">
 
-                <!-- 3-Tab Header Strip: Download status | Speed Limiter | Options on completion -->
-                <StackPanel Orientation="Horizontal" Margin="2,0,0,0">
-                    <RadioButton Style="{StaticResource ProgressTabButton}" GroupName="dlTabs"
-                                 IsChecked="{Binding IsStatusTab, Mode=TwoWay}"
-                                 Content="{Binding [dl_tab_status], Source={StaticResource Loc}}"/>
-                    <RadioButton Style="{StaticResource ProgressTabButton}" GroupName="dlTabs"
-                                 IsChecked="{Binding IsSpeedLimiterTab, Mode=TwoWay}"
-                                 Content="{Binding [dl_tab_limiter], Source={StaticResource Loc}}"/>
-                    <RadioButton Style="{StaticResource ProgressTabButton}" GroupName="dlTabs"
-                                 IsChecked="{Binding IsCompletionTab, Mode=TwoWay}"
-                                 Content="{Binding [dl_tab_completion], Source={StaticResource Loc}}"/>
-                </StackPanel>
+                <!-- Header Strip: Pill Tabs + Live Percent Pill -->
+                <Grid Margin="0,0,0,12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" Orientation="Horizontal">
+                        <RadioButton Style="{StaticResource ProgressTabButton}" GroupName="dlTabs"
+                                     IsChecked="{Binding IsStatusTab, Mode=TwoWay}"
+                                     Content="{Binding [dl_tab_status], Source={StaticResource Loc}}"/>
+                        <RadioButton Style="{StaticResource ProgressTabButton}" GroupName="dlTabs"
+                                     IsChecked="{Binding IsSpeedLimiterTab, Mode=TwoWay}"
+                                     Content="{Binding [dl_tab_limiter], Source={StaticResource Loc}}"/>
+                        <RadioButton Style="{StaticResource ProgressTabButton}" GroupName="dlTabs"
+                                     IsChecked="{Binding IsCompletionTab, Mode=TwoWay}"
+                                     Content="{Binding [dl_tab_completion], Source={StaticResource Loc}}"/>
+                    </StackPanel>
+
+                    <Border Grid.Column="1" Background="{DynamicResource SelectedBrush}"
+                            BorderBrush="{DynamicResource CardHoverBorderBrush}" BorderThickness="1"
+                            CornerRadius="10" Padding="11,4" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Item.PercentText}" FontSize="13" FontWeight="Bold"
+                                   Foreground="{DynamicResource AccentBrush}"/>
+                    </Border>
+                </Grid>
 
                 <!-- ======================= TAB 1: Download Status ======================= -->
                 <StackPanel Visibility="{Binding IsStatusTab, Converter={StaticResource BoolToVis}}">
 
-                    <!-- Structured IDM Telemetry Box -->
-                    <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderMedium}"
-                            BorderThickness="1" CornerRadius="0,8,8,8" Padding="14,11"
+                    <!-- Structured Telemetry Card -->
+                    <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderSoft}"
+                            BorderThickness="1" CornerRadius="14" Padding="16,13"
                             DataContext="{Binding Item}">
                         <StackPanel>
-                            <!-- Full URL Line -->
-                            <TextBlock Text="{Binding Url}" FontSize="12" Margin="0,0,0,8"
-                                       Foreground="{DynamicResource TextPrimary}"
-                                       TextTrimming="CharacterEllipsis" ToolTip="{Binding Url}"/>
+                            <!-- Full URL Pill Line -->
+                            <Border Background="{DynamicResource SurfaceAltBrush}" CornerRadius="8" Padding="10,6" Margin="0,0,0,11">
+                                <TextBlock Text="{Binding Url}" FontSize="11.5"
+                                           Style="{StaticResource SecondaryText}"
+                                           TextTrimming="CharacterEllipsis" ToolTip="{Binding Url}"/>
+                            </Border>
 
                             <!-- Key-Value Telemetry Grid -->
                             <Grid>
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="140"/>
+                                    <ColumnDefinition Width="146"/>
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
                                 <Grid.RowDefinitions>
-                                    <RowDefinition Height="21"/>
-                                    <RowDefinition Height="21"/>
-                                    <RowDefinition Height="21"/>
-                                    <RowDefinition Height="21"/>
-                                    <RowDefinition Height="21"/>
-                                    <RowDefinition Height="21"/>
+                                    <RowDefinition Height="24"/>
+                                    <RowDefinition Height="24"/>
+                                    <RowDefinition Height="24"/>
+                                    <RowDefinition Height="24"/>
+                                    <RowDefinition Height="24"/>
+                                    <RowDefinition Height="24"/>
                                 </Grid.RowDefinitions>
 
                                 <!-- Status -->
                                 <TextBlock Grid.Row="0" Grid.Column="0" Style="{StaticResource SecondaryText}" FontSize="12" VerticalAlignment="Center"
                                            Text="{Binding [dl_status_row], Source={StaticResource Loc}}"/>
                                 <TextBlock Grid.Row="0" Grid.Column="1" Grid.ColumnSpan="2" Text="{Binding LiveStatusDetailText}"
-                                           FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center">
+                                           FontSize="12.5" FontWeight="Bold" VerticalAlignment="Center">
                                     <TextBlock.Style>
                                         <Style TargetType="TextBlock">
                                             <Setter Property="Foreground" Value="{DynamicResource AccentBrush}"/>
@@ -281,28 +308,28 @@
                                 <!-- File Size -->
                                 <TextBlock Grid.Row="1" Grid.Column="0" Style="{StaticResource SecondaryText}" FontSize="12" VerticalAlignment="Center"
                                            Text="{Binding [dl_filesize_row], Source={StaticResource Loc}}"/>
-                                <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding SizeText}" FontSize="12" FontWeight="Medium" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding SizeText}" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
 
                                 <!-- Downloaded + Exact Percentage -->
                                 <TextBlock Grid.Row="2" Grid.Column="0" Style="{StaticResource SecondaryText}" FontSize="12" VerticalAlignment="Center"
                                            Text="{Binding [dl_downloaded_label], Source={StaticResource Loc}}"/>
-                                <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding DetailedDownloadedText}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding DetailedDownloadedText}" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
 
                                 <!-- Transfer Rate -->
                                 <TextBlock Grid.Row="3" Grid.Column="0" Style="{StaticResource SecondaryText}" FontSize="12" VerticalAlignment="Center"
                                            Text="{Binding [dl_speed_label], Source={StaticResource Loc}}"/>
-                                <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding DetailedSpeedText}" FontSize="12" FontWeight="SemiBold"
-                                           Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding DetailedSpeedText}" FontSize="13" FontWeight="Bold"
+                                           Foreground="{DynamicResource KpiSpeedValueFg}" VerticalAlignment="Center"/>
 
                                 <!-- Time Left -->
                                 <TextBlock Grid.Row="4" Grid.Column="0" Style="{StaticResource SecondaryText}" FontSize="12" VerticalAlignment="Center"
                                            Text="{Binding [dl_eta_label], Source={StaticResource Loc}}"/>
-                                <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding DetailedEtaText}" FontSize="12" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding DetailedEtaText}" FontSize="12.5" VerticalAlignment="Center"/>
 
                                 <!-- Resume Capability -->
                                 <TextBlock Grid.Row="5" Grid.Column="0" Style="{StaticResource SecondaryText}" FontSize="12" VerticalAlignment="Center"
                                            Text="{Binding [dl_resume_row], Source={StaticResource Loc}}"/>
-                                <TextBlock Grid.Row="5" Grid.Column="1" Text="{Binding RangesText}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center">
+                                <TextBlock Grid.Row="5" Grid.Column="1" Text="{Binding RangesText}" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center">
                                     <TextBlock.Style>
                                         <Style TargetType="TextBlock">
                                             <Setter Property="Foreground" Value="{DynamicResource TextSecondary}"/>
@@ -316,21 +343,22 @@
                                 </TextBlock>
                             </Grid>
 
-                            <TextBlock Foreground="{DynamicResource DangerBrush}" FontSize="11.5" TextWrapping="Wrap" Margin="0,6,0,0"
+                            <TextBlock Foreground="{DynamicResource DangerBrush}" FontSize="11.5" TextWrapping="Wrap" Margin="0,8,0,0"
                                        Text="{Binding ErrorMessage}"
                                        Visibility="{Binding HasError, Converter={StaticResource BoolToVis}}"/>
                         </StackPanel>
                     </Border>
 
-                    <!-- Overall Progress Bar -->
-                    <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderMedium}"
-                            BorderThickness="1" CornerRadius="4" Padding="2" Margin="0,10,0,10">
-                        <ProgressBar Style="{StaticResource NahrProgressBar}" Height="14"
+                    <!-- Overall Flowing River Progress Bar -->
+                    <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderSoft}"
+                            BorderThickness="1" CornerRadius="9" Padding="4" Margin="0,12,0,12">
+                        <ProgressBar Style="{StaticResource NahrProgressBar}" Height="13"
                                      Value="{Binding Item.ProgressPercent, Mode=OneWay}"
-                                     IsIndeterminate="{Binding Item.IsIndeterminate, Mode=OneWay}"/>
+                                     IsIndeterminate="{Binding Item.IsIndeterminate, Mode=OneWay}"
+                                     Tag="{Binding Item.IsDownloading}"/>
                     </Border>
 
-                    <!-- Action Row (Active / Paused): [<< Hide details]   ......   [Pause / Resume] [Cancel] -->
+                    <!-- Action Row (Active / Paused) -->
                     <Grid Visibility="{Binding IsActiveOrPaused, Converter={StaticResource BoolToVis}}">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
@@ -338,64 +366,67 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
 
-                        <Button Grid.Column="0" Style="{StaticResource SubtleButton}" MinWidth="130" Padding="14,6"
+                        <Button Grid.Column="0" Style="{StaticResource SubtleButton}" MinWidth="136" Padding="14,7"
                                 BorderThickness="1"
                                 Command="{Binding ToggleDetailsCommand}"
                                 Content="{Binding DetailsToggleText}"/>
 
                         <StackPanel Grid.Column="2" Orientation="Horizontal" DataContext="{Binding Item}">
-                            <Button Style="{StaticResource AccentButton}" MinWidth="98" Padding="16,6" Margin="0,0,8,0"
+                            <Button Style="{StaticResource AccentButton}" MinWidth="104" Padding="16,7.5" Margin="0,0,8,0"
                                     Command="{Binding StartCommand}"
                                     Content="{Binding PrimaryActionText}"
                                     Visibility="{Binding ShowStart, Converter={StaticResource BoolToVis}}"/>
-                            <Button Style="{StaticResource SubtleButton}" MinWidth="98" Padding="16,6" Margin="0,0,8,0"
+                            <Button Style="{StaticResource SubtleButton}" MinWidth="100" Padding="16,7.5" Margin="0,0,8,0"
                                     Command="{Binding PauseCommand}"
                                     Content="{Binding [act_pause], Source={StaticResource Loc}}"
                                     Visibility="{Binding ShowPause, Converter={StaticResource BoolToVis}}"/>
-                            <Button Style="{StaticResource SubtleButton}" MinWidth="98" Padding="16,6"
+                            <Button Style="{StaticResource SubtleButton}" MinWidth="98" Padding="16,7.5"
                                     Command="{Binding CancelCommand}"
                                     Content="{Binding [act_cancel], Source={StaticResource Loc}}"
                                     Visibility="{Binding CanCancel, Converter={StaticResource BoolToVis}}"/>
                         </StackPanel>
                     </Grid>
 
-                    <!-- Action Row (Completed): [✓ Completed]   ......   [Close] [Open Folder] [Open] -->
+                    <!-- Action Row (Completed) -->
                     <Grid Visibility="{Binding IsCompleted, Converter={StaticResource BoolToVis}}">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                            <TextBlock Style="{StaticResource IconText}" Text="&#xE73E;" FontSize="15"
-                                       Foreground="{DynamicResource SuccessBrush}" Margin="0,0,8,0"/>
-                            <TextBlock Text="{Binding [dl_completed_msg], Source={StaticResource Loc}}"
-                                       Foreground="{DynamicResource SuccessBrush}" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                        </StackPanel>
+                        <Border Grid.Column="0" Background="{DynamicResource SuccessSoftBrush}" CornerRadius="10"
+                                Padding="12,6" HorizontalAlignment="Left" VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Style="{StaticResource IconText}" Text="&#xE73E;" FontSize="15"
+                                           Foreground="{DynamicResource SuccessBrush}" Margin="0,0,8,0"/>
+                                <TextBlock Text="{Binding [dl_completed_msg], Source={StaticResource Loc}}"
+                                           Foreground="{DynamicResource SuccessBrush}" FontWeight="Bold" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Border>
                         <StackPanel Grid.Column="1" Orientation="Horizontal">
-                            <Button Style="{StaticResource SubtleButton}" Padding="14,6" Margin="0,0,8,0"
+                            <Button Style="{StaticResource SubtleButton}" Padding="14,7.5" Margin="0,0,8,0"
                                     Command="{Binding CloseWindowCommand}"
                                     Content="{Binding [btn_close], Source={StaticResource Loc}}"/>
-                            <Button Style="{StaticResource SubtleButton}" Padding="14,6" Margin="0,0,8,0"
+                            <Button Style="{StaticResource SubtleButton}" Padding="14,7.5" Margin="0,0,8,0"
                                     Command="{Binding Item.OpenFolderCommand}"
                                     Content="{Binding [act_open_folder], Source={StaticResource Loc}}"/>
-                            <Button Style="{StaticResource AccentButton}" Padding="18,6"
+                            <Button Style="{StaticResource AccentButton}" Padding="18,7.5"
                                     Command="{Binding Item.OpenCommand}"
                                     Content="{Binding [act_open], Source={StaticResource Loc}}"/>
                         </StackPanel>
                     </Grid>
 
-                    <!-- Collapsible IDM Connection Positions Map + Per-Connection Table -->
-                    <StackPanel Margin="0,12,0,0"
+                    <!-- Collapsible Connection Positions Map + Per-Connection Table -->
+                    <StackPanel Margin="0,14,0,0"
                                 Visibility="{Binding ShowConnectionDetails, Converter={StaticResource BoolToVis}}">
 
                         <TextBlock Text="{Binding [dl_conn_positions], Source={StaticResource Loc}}"
-                                   FontSize="11.5" Style="{StaticResource SecondaryText}"
-                                   HorizontalAlignment="Center" Margin="0,0,0,5"/>
+                                   FontSize="11.5" FontWeight="SemiBold" Style="{StaticResource SecondaryText}"
+                                   HorizontalAlignment="Center" Margin="0,0,0,6"/>
 
-                        <!-- Visual Multi-Connection Start Positions & Progress Map Bar -->
-                        <Border Height="16" Background="{DynamicResource SurfaceAltBrush}"
-                                BorderBrush="{DynamicResource BorderMedium}" BorderThickness="1" CornerRadius="2"
-                                ClipToBounds="True" Margin="0,0,0,8">
+                        <!-- Visual Multi-Connection Progress Map Bar -->
+                        <Border Height="16" Background="{DynamicResource ProgressTrackBrush}"
+                                BorderBrush="{DynamicResource BorderSoft}" BorderThickness="1" CornerRadius="6"
+                                ClipToBounds="True" Margin="0,0,0,10">
                             <ItemsControl ItemsSource="{Binding Item.Segments}">
                                 <ItemsControl.ItemsPanel>
                                     <ItemsPanelTemplate>
@@ -407,22 +438,20 @@
                                         <Grid>
                                             <ProgressBar Style="{StaticResource SegmentMapBar}"
                                                          Value="{Binding Percent, Mode=OneWay}"/>
-                                            <!-- IDM-style red connection start-position marker -->
-                                            <Border Width="2" HorizontalAlignment="Left"
-                                                    Background="{DynamicResource DangerBrush}"/>
+                                            <Border Width="1.5" HorizontalAlignment="Left"
+                                                    Background="{DynamicResource SegmentDividerBrush}"/>
                                         </Grid>
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
                         </Border>
 
-                        <!-- Connections Table (N. | Downloaded | Info) -->
-                        <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderMedium}"
-                                BorderThickness="1" CornerRadius="4" ClipToBounds="True">
+                        <!-- Connections Table -->
+                        <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderSoft}"
+                                BorderThickness="1" CornerRadius="11" ClipToBounds="True">
                             <StackPanel>
-                                <!-- Table Header -->
-                                <Border Background="{DynamicResource SurfaceAltBrush}" BorderBrush="{DynamicResource BorderSoft}"
-                                        BorderThickness="0,0,0,1" Padding="10,5">
+                                <Border Background="{DynamicResource TableHeaderBackground}" BorderBrush="{DynamicResource BorderSoft}"
+                                        BorderThickness="0,0,0,1" Padding="11,6">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="42"/>
@@ -438,19 +467,18 @@
                                     </Grid>
                                 </Border>
 
-                                <!-- Table Rows -->
-                                <ScrollViewer Height="136" VerticalScrollBarVisibility="Auto">
+                                <ScrollViewer Height="138" VerticalScrollBarVisibility="Auto">
                                     <ItemsControl ItemsSource="{Binding Item.Segments}">
                                         <ItemsControl.ItemTemplate>
                                             <DataTemplate>
                                                 <Border BorderBrush="{DynamicResource BorderSoft}" BorderThickness="0,0,0,1"
-                                                        Padding="10,4">
+                                                        Padding="11,5">
                                                     <Grid>
                                                         <Grid.ColumnDefinitions>
                                                             <ColumnDefinition Width="42"/>
                                                             <ColumnDefinition Width="125"/>
                                                             <ColumnDefinition Width="*"/>
-                                                            <ColumnDefinition Width="68"/>
+                                                            <ColumnDefinition Width="72"/>
                                                         </Grid.ColumnDefinitions>
                                                         <TextBlock Grid.Column="0" Text="{Binding Index}" FontSize="11.5"
                                                                    Style="{StaticResource SecondaryText}" VerticalAlignment="Center"/>
@@ -459,7 +487,7 @@
                                                         <TextBlock Grid.Column="2" Text="{Binding InfoText}" FontSize="11.5"
                                                                    Style="{StaticResource SecondaryText}" VerticalAlignment="Center"
                                                                    TextTrimming="CharacterEllipsis"/>
-                                                        <ProgressBar Grid.Column="3" Style="{StaticResource NahrProgressBar}" Height="4"
+                                                        <ProgressBar Grid.Column="3" Style="{StaticResource NahrProgressBar}" Height="5"
                                                                      Value="{Binding Percent, Mode=OneWay}" VerticalAlignment="Center"/>
                                                     </Grid>
                                                 </Border>
@@ -473,46 +501,45 @@
                 </StackPanel>
 
                 <!-- ======================= TAB 2: Speed Limiter ======================= -->
-                <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderMedium}"
-                        BorderThickness="1" CornerRadius="0,8,8,8" Padding="18,16"
+                <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderSoft}"
+                        BorderThickness="1" CornerRadius="14" Padding="20,18"
                         Visibility="{Binding IsSpeedLimiterTab, Converter={StaticResource BoolToVis}}">
                     <StackPanel>
                         <CheckBox Style="{StaticResource RowSelectCheckBox}"
                                   IsChecked="{Binding UseSpeedLimiter, Mode=TwoWay}"
                                   Content="{Binding [dl_limiter_enable], Source={StaticResource Loc}}"/>
-                        <TextBlock Style="{StaticResource SecondaryText}" FontSize="11.5" Margin="25,5,0,16"
+                        <TextBlock Style="{StaticResource SecondaryText}" FontSize="11.5" Margin="26,5,0,16"
                                    TextWrapping="Wrap"
                                    Text="{Binding [dl_limiter_hint], Source={StaticResource Loc}}"/>
 
                         <TextBlock FontWeight="SemiBold" FontSize="12.5" Margin="0,0,0,6"
                                    Text="{Binding [dl_limiter_rate], Source={StaticResource Loc}}"/>
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
-                            <TextBox Style="{StaticResource NahrTextBox}" Width="150"
+                            <TextBox Style="{StaticResource NahrTextBox}" Width="156"
                                      Text="{Binding SpeedLimitKBpsText, UpdateSourceTrigger=PropertyChanged}"/>
-                            <Button Style="{StaticResource AccentButton}" Margin="10,0,0,0" Padding="16,8"
+                            <Button Style="{StaticResource AccentButton}" Margin="10,0,0,0" Padding="18,9"
                                     Command="{Binding ApplySpeedLimitCommand}"
                                     Content="{Binding [dl_limiter_apply], Source={StaticResource Loc}}"/>
                         </StackPanel>
 
-                        <!-- Quick Speed Presets -->
                         <StackPanel Orientation="Horizontal">
-                            <Button Style="{StaticResource SubtleButton}" Padding="10,5" Margin="0,0,6,0"
+                            <Button Style="{StaticResource SubtleButton}" Padding="10,5.5" Margin="0,0,6,0"
                                     Command="{Binding Preset256Command}" Content="256 KB/s"/>
-                            <Button Style="{StaticResource SubtleButton}" Padding="10,5" Margin="0,0,6,0"
+                            <Button Style="{StaticResource SubtleButton}" Padding="10,5.5" Margin="0,0,6,0"
                                     Command="{Binding Preset512Command}" Content="512 KB/s"/>
-                            <Button Style="{StaticResource SubtleButton}" Padding="10,5" Margin="0,0,6,0"
+                            <Button Style="{StaticResource SubtleButton}" Padding="10,5.5" Margin="0,0,6,0"
                                     Command="{Binding Preset1024Command}" Content="1 MB/s"/>
-                            <Button Style="{StaticResource SubtleButton}" Padding="10,5" Margin="0,0,6,0"
+                            <Button Style="{StaticResource SubtleButton}" Padding="10,5.5" Margin="0,0,6,0"
                                     Command="{Binding Preset2048Command}" Content="2 MB/s"/>
-                            <Button Style="{StaticResource SubtleButton}" Padding="10,5"
+                            <Button Style="{StaticResource SubtleButton}" Padding="10,5.5"
                                     Command="{Binding Preset5120Command}" Content="5 MB/s"/>
                         </StackPanel>
                     </StackPanel>
                 </Border>
 
                 <!-- ======================= TAB 3: Options on Completion ======================= -->
-                <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderMedium}"
-                        BorderThickness="1" CornerRadius="0,8,8,8" Padding="18,16"
+                <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderSoft}"
+                        BorderThickness="1" CornerRadius="14" Padding="20,18"
                         Visibility="{Binding IsCompletionTab, Converter={StaticResource BoolToVis}}">
                     <StackPanel>
                         <CheckBox Style="{StaticResource RowSelectCheckBox}" Margin="0,0,0,12"
@@ -537,7 +564,7 @@
                             <TextBlock Grid.Column="0" Text="{Binding Item.FilePath}" FontSize="12"
                                        VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                                        ToolTip="{Binding Item.FilePath}"/>
-                            <Button Grid.Column="1" Style="{StaticResource SubtleButton}" Padding="12,6" Margin="10,0,0,0"
+                            <Button Grid.Column="1" Style="{StaticResource SubtleButton}" Padding="12,6.5" Margin="10,0,0,0"
                                     Command="{Binding Item.OpenFolderCommand}"
                                     Content="{Binding [act_open_folder], Source={StaticResource Loc}}"/>
                         </Grid>
