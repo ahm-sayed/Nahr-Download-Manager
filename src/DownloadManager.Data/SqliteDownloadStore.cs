@@ -9,7 +9,8 @@ public sealed class SqliteDownloadStore(SqliteDatabase db) : IDownloadStore
 {
     private const string Columns =
         "id, url, final_url, file_name, file_path, category, total_bytes, supports_ranges, etag, last_modified, content_type, " +
-        "status, error, connections, speed_limit, single_stream_bytes, created_at, completed_at, group_id, group_title";
+        "status, error, connections, speed_limit, single_stream_bytes, created_at, completed_at, group_id, group_title, " +
+        "user_agent, referer, accept_header, accept_language, priority, is_hls, hls_origin, hls_companion_audio, hls_audio_only, hls_audio_ext, hls_audio_bitrate";
 
     public Task SaveAsync(DownloadItem s, CancellationToken ct = default)
     {
@@ -17,10 +18,12 @@ public sealed class SqliteDownloadStore(SqliteDatabase db) : IDownloadStore
         var sanitized = s.SanitisedSnapshot();
         db.Transaction(() =>
         {
-            db.Execute($"INSERT OR REPLACE INTO downloads ({Columns}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            db.Execute($"INSERT OR REPLACE INTO downloads ({Columns}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 sanitized.Id, sanitized.Url, sanitized.FinalUrl, sanitized.FileName, sanitized.FilePath, sanitized.Category, sanitized.TotalBytes, sanitized.SupportsRanges, sanitized.ETag, sanitized.LastModified,
                 sanitized.ContentType, (int)sanitized.Status, sanitized.ErrorMessage, sanitized.Connections, sanitized.SpeedLimitBytesPerSecond, sanitized.SingleStreamBytes,
-                sanitized.CreatedAt, sanitized.CompletedAt, sanitized.GroupId, sanitized.GroupTitle);
+                sanitized.CreatedAt, sanitized.CompletedAt, sanitized.GroupId, sanitized.GroupTitle,
+                sanitized.UserAgent, sanitized.Referer, sanitized.Accept, sanitized.AcceptLanguage, sanitized.Priority,
+                sanitized.IsHlsStream, sanitized.HlsOrigin, sanitized.HlsCompanionAudioUrl, sanitized.HlsAudioOnly, sanitized.HlsAudioExt, sanitized.HlsAudioBitrateKbps);
             db.Execute("DELETE FROM segments WHERE download_id = ?", sanitized.Id);
             foreach (var seg in sanitized.Segments)
                 db.Execute("INSERT INTO segments (download_id, idx, start_byte, end_byte, downloaded) VALUES (?,?,?,?,?)",
@@ -79,6 +82,17 @@ public sealed class SqliteDownloadStore(SqliteDatabase db) : IDownloadStore
         CompletedAt = r.GetNullableString(17) is { } c ? DateTimeOffset.Parse(c, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind) : null,
         GroupId = r.GetNullableString(18),
         GroupTitle = r.GetNullableString(19),
+        UserAgent = r.GetNullableString(20),
+        Referer = r.GetNullableString(21),
+        Accept = r.GetNullableString(22),
+        AcceptLanguage = r.GetNullableString(23),
+        Priority = (int)r.GetInt64(24),
+        IsHlsStream = r.GetInt64(25) != 0,
+        HlsOrigin = r.GetNullableString(26),
+        HlsCompanionAudioUrl = r.GetNullableString(27),
+        HlsAudioOnly = r.GetInt64(28) != 0,
+        HlsAudioExt = r.GetNullableString(29),
+        HlsAudioBitrateKbps = (int)r.GetInt64(30),
     };
 }
 

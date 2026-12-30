@@ -15,6 +15,7 @@ public partial class FloatingTrackerWindow : Window
     private readonly DispatcherTimer _hideDelayTimer;
     private bool _hasPositioned;
     private bool _isMiniMode;
+    private bool _allowClose;
 
     public FloatingTrackerWindow(MainViewModel vm)
     {
@@ -29,11 +30,32 @@ public partial class FloatingTrackerWindow : Window
             if (!_vm.HasFloatingTracker) Hide();
         };
 
-        Loaded += (_, _) => EnsureBottomRightPosition();
+        Loaded += (_, _) =>
+        {
+            if (!_hasPositioned) EnsureBottomRightPosition();
+        };
         SizeChanged += (_, _) =>
         {
             if (!_hasPositioned) EnsureBottomRightPosition();
         };
+        Closing += (_, e) =>
+        {
+            // Never let Alt+F4 permanently close the reusable tracker window (calling Show() after Close() crashes WPF).
+            if (!_allowClose)
+            {
+                e.Cancel = true;
+                _hideDelayTimer.Stop();
+                Hide();
+            }
+        };
+        Closed += (_, _) => _hideDelayTimer.Stop();
+    }
+
+    public void CloseForShutdown()
+    {
+        _allowClose = true;
+        _hideDelayTimer.Stop();
+        Close();
     }
 
     public void SyncVisibility(bool hasActive)
@@ -44,7 +66,7 @@ public partial class FloatingTrackerWindow : Window
             if (!IsVisible)
             {
                 Show();
-                EnsureBottomRightPosition();
+                if (!_hasPositioned) EnsureBottomRightPosition();
             }
         }
         else if (IsVisible)
@@ -66,7 +88,7 @@ public partial class FloatingTrackerWindow : Window
 
     private void OnMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (e.ButtonState != MouseButtonState.Pressed) return;
+        if (e.ButtonState != MouseButtonState.Pressed || e.ClickCount != 1) return;
         var startPos = new Point(Left, Top);
         try { DragMove(); } catch { }
         if (_isMiniMode && Math.Abs(Left - startPos.X) < 3 && Math.Abs(Top - startPos.Y) < 3)
@@ -77,6 +99,7 @@ public partial class FloatingTrackerWindow : Window
 
     private void OnMouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
+        e.Handled = true;
         if (_isMiniMode)
         {
             SetMiniMode(false);
@@ -104,8 +127,10 @@ public partial class FloatingTrackerWindow : Window
 
         if (_hasPositioned && ActualWidth > 0 && ActualHeight > 0)
         {
-            Left = Math.Max(8, rightEdge - ActualWidth);
-            Top = Math.Max(8, bottomEdge - ActualHeight);
+            var minLeft = SystemParameters.VirtualScreenLeft + 8;
+            var minTop = SystemParameters.VirtualScreenTop + 8;
+            Left = Math.Max(minLeft, rightEdge - ActualWidth);
+            Top = Math.Max(minTop, bottomEdge - ActualHeight);
         }
     }
 }

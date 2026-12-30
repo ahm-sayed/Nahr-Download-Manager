@@ -4,6 +4,7 @@ using System.Net.Http.Headers;
 using System.IO;
 using DownloadManager.Core.Abstractions;
 using DownloadManager.Core.Models;
+using DownloadManager.Core.Security;
 
 namespace DownloadManager.Engine;
 
@@ -19,9 +20,10 @@ public sealed record ProbeResult(
 public static class HttpProbe
 {
     /// <summary>
-    /// Sends GET with "Range: bytes=0-0" and reads headers only. Range support is accepted only for a well-formed
-    /// 206 whose Content-Range is exactly "bytes 0-0/N"; anything else is treated as "no range support".
-    /// If a HEAD/Range GET 0-0 returns 403, falls back to a plain GET with Range: bytes=0-0.
+    /// Probes a URL for size, filename, validators, and byte-range support.
+    /// Standard RFC 9110 servers ignore Range on HEAD and return 200 OK with Accept-Ranges: bytes,
+    /// so unless HEAD returns 206, 416 */0, or 200 with Accept-Ranges: none, we verify ranges using
+    /// GET Range: bytes=0-0 (and fall back to plain GET if Range is rejected).
     /// </summary>
     public static async Task<ProbeResult> ProbeAsync(HttpClient http, Uri uri, TimeSpan headersTimeout, CancellationToken ct, DownloadItem? item = null)
     {
@@ -30,16 +32,49 @@ public static class HttpProbe
         if (!HasSignedQueryToken(uri))
         {
             using var probeResult = await ProbeOnceAsync(http, uri, HttpMethod.Head, headersTimeout, ct, item, sendRange: true).ConfigureAwait(false);
-            if (probeResult.StatusCode is not (HttpStatusCode.Forbidden or HttpStatusCode.MethodNotAllowed
-                or HttpStatusCode.NotImplemented or HttpStatusCode.BadRequest))
+
+            if (probeResult.StatusCode == HttpStatusCode.PartialContent)
+                return BuildResult(probeResult, uri);
+
+            if (probeResult.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable &&
+                probeResult.Content.Headers.ContentRange?.Length == 0)
+                return BuildResult(probeResult, uri);
+
+            // Only trust HEAD 2xx as "no ranges" when the server explicitly advertises Accept-Ranges: none
+            // or returns an HTML page (avoiding an unnecessary GET probe for non-ranged HTML responses).
+            if (probeResult.IsSuccessStatusCode)
             {
+                var explicitlyNoRanges = probeResult.Headers.AcceptRanges.Any(v =>
+                    string.Equals(v, "none", StringComparison.OrdinalIgnoreCase));
+                var ctMedia = probeResult.Content.Headers.ContentType?.MediaType;
+                var isHtml = ctMedia is not null &&
+                    (ctMedia.StartsWith("text/html", StringComparison.OrdinalIgnoreCase) ||
+                     ctMedia.StartsWith("application/xhtml", StringComparison.OrdinalIgnoreCase));
+
+                if (explicitlyNoRanges || isHtml)
+                    return BuildResult(probeResult, uri);
+                // Otherwise (standard RFC 9110 200 OK on HEAD with Accept-Ranges: bytes or absent),
+                // fall through to GET Range: 0-0 to verify real 206 Partial Content support.
+            }
+            else if (probeResult.StatusCode is not (HttpStatusCode.Forbidden
+                or HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotImplemented
+                or HttpStatusCode.BadRequest or HttpStatusCode.RequestedRangeNotSatisfiable))
+            {
+                // Transient 429/5xx or permanent 404 propagate directly without double-hitting.
                 return BuildResult(probeResult, uri);
             }
         }
 
-        // Fallback 1 (or primary for signed URLs): GET with Range: 0-0
+        // Fallback 1 (or primary for signed URLs / standard RFC 9110 HEAD 200): GET with Range: 0-0
         using var fallback = await ProbeOnceAsync(http, uri, HttpMethod.Get, headersTimeout, ct, item, sendRange: true).ConfigureAwait(false);
         if (fallback.IsSuccessStatusCode)
+        {
+            return BuildResult(fallback, uri);
+        }
+
+        // Genuine 0-byte file: 416 with Content-Range: bytes */0 — no need for a plain GET fallback.
+        if (fallback.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable &&
+            fallback.Content.Headers.ContentRange?.Length == 0)
         {
             return BuildResult(fallback, uri);
         }
@@ -73,6 +108,8 @@ public static class HttpProbe
         ApplyHeaders(req, item, uri);
         if (sendRange)
             req.Headers.Range = new RangeHeaderValue(0, 0);
+        // Always enforce identity encoding even if ExtraHeaders supplied Accept-Encoding.
+        req.Headers.AcceptEncoding.Clear();
         req.Headers.AcceptEncoding.ParseAdd("identity");
 
         return await SendForHeadersAsync(http, req, headersTimeout, ct).ConfigureAwait(false);
@@ -86,7 +123,7 @@ public static class HttpProbe
         if (!string.IsNullOrWhiteSpace(item.UserAgent))
         {
             req.Headers.UserAgent.Clear();
-            req.Headers.UserAgent.ParseAdd(item.UserAgent);
+            req.Headers.TryAddWithoutValidation("User-Agent", item.UserAgent);
         }
 
         // Referer: only an explicit value supplied by the user (or later by a browser extension).
@@ -104,21 +141,24 @@ public static class HttpProbe
         if (!string.IsNullOrWhiteSpace(item.Accept))
         {
             req.Headers.Accept.Clear();
-            req.Headers.Accept.ParseAdd(item.Accept);
+            req.Headers.TryAddWithoutValidation("Accept", item.Accept);
         }
 
         // Per-download Accept-Language
         if (!string.IsNullOrWhiteSpace(item.AcceptLanguage))
         {
             req.Headers.AcceptLanguage.Clear();
-            req.Headers.AcceptLanguage.ParseAdd(item.AcceptLanguage);
+            req.Headers.TryAddWithoutValidation("Accept-Language", item.AcceptLanguage);
         }
 
-        // Extra headers
+        // Extra headers (never send persisted "[redacted]" placeholders over the wire)
         if (item.ExtraHeaders is { Count: > 0 })
         {
             foreach (var kvp in item.ExtraHeaders)
             {
+                if (string.IsNullOrWhiteSpace(kvp.Key) ||
+                    string.Equals(kvp.Value, HeaderSanitiser.Redacted, StringComparison.Ordinal))
+                    continue;
                 if (req.Headers.Contains(kvp.Key))
                 {
                     req.Headers.Remove(kvp.Key);

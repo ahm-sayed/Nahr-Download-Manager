@@ -61,8 +61,15 @@ public sealed class SpeedMeter(TimeSpan? window = null)
         }
     }
 
-    public static TimeSpan? EstimateRemaining(long remainingBytes, double bytesPerSecond) =>
-        bytesPerSecond < 1 || remainingBytes < 0 ? null : TimeSpan.FromSeconds(remainingBytes / bytesPerSecond);
+    public static TimeSpan? EstimateRemaining(long remainingBytes, double bytesPerSecond)
+    {
+        if (!double.IsFinite(bytesPerSecond) || bytesPerSecond < 1 || remainingBytes < 0)
+            return null;
+        var seconds = remainingBytes / bytesPerSecond;
+        if (!double.IsFinite(seconds) || seconds < 0 || seconds > TimeSpan.FromDays(365).TotalSeconds)
+            return null;
+        return TimeSpan.FromSeconds(seconds);
+    }
 
     private void Prune(long now)
     {

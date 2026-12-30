@@ -255,6 +255,7 @@ public sealed class AddDownloadViewModel : ObservableObject
     }
 
     public YouTubeVideoInfo? CachedVideoInfo { get; set; }
+    public string? CachedVideoUrl { get; set; }
 
     public string UrlsText
     {

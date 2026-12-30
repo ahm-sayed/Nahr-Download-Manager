@@ -37,6 +37,17 @@ public sealed class DownloadItem
     public Dictionary<string, string>? ExtraHeaders { get; set; }
     public bool? NeedsHtmlWarning { get; set; }
 
+    /// <summary>Queue scheduling priority (higher runs first). Defaults to 0 on bare items; AddDownloadRequest defaults to 50.</summary>
+    public int Priority { get; set; }
+
+    // Non-sensitive HLS configuration persisted so interrupted HLS downloads recover cleanly across restarts.
+    public bool IsHlsStream { get; set; }
+    public string? HlsOrigin { get; set; }
+    public string? HlsCompanionAudioUrl { get; set; }
+    public bool HlsAudioOnly { get; set; }
+    public string? HlsAudioExt { get; set; }
+    public int HlsAudioBitrateKbps { get; set; }
+
     /// <summary>Optional group (e.g. a YouTube playlist) this download belongs to. Items sharing a GroupId are shown nested.</summary>
     public string? GroupId { get; set; }
 
@@ -83,6 +94,8 @@ public sealed class DownloadItem
         var copy = (DownloadItem)MemberwiseClone();
         copy.Segments = Segments.Select(s => s.Clone()).ToList();
         copy._singleStreamBytes = SingleStreamBytes;
+        if (copy.ExtraHeaders is { Count: > 0 })
+            copy.ExtraHeaders = new Dictionary<string, string>(copy.ExtraHeaders);
         return copy;
     }
 }

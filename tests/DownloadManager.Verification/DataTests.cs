@@ -174,9 +174,9 @@ public static class DataTests
             }
 
             using var migrated = SqliteDatabase.Open(path);
-            Assert.Equal(2L, migrated.QueryScalar<long>("PRAGMA user_version"), "schema upgraded to v2");
+            Assert.Equal((long)SqliteDatabase.CurrentSchemaVersion, migrated.QueryScalar<long>("PRAGMA user_version"), "schema upgraded to current version");
             var loaded = (await new SqliteDownloadStore(migrated).GetAsync(id))!;
-            Assert.True(loaded is not null && loaded.FileName == "old.bin" && loaded.GroupId is null, "old row kept, no group");
+            Assert.True(loaded is not null && loaded.FileName == "old.bin" && loaded.GroupId is null && loaded.Priority == 50 && !loaded.IsHlsStream, "old row kept, defaults applied");
         });
 
         yield return new TestCase("sqlite: a database from a newer version is refused, not corrupted", _ =>

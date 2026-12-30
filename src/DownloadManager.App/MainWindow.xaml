@@ -393,19 +393,19 @@
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
                                         <Grid>
-                                            <Grid.ContextMenu>
-                                                <ContextMenu>
-                                                    <MenuItem Header="{Binding [act_progress_win], Source={StaticResource Loc}}" Command="{Binding OpenProgressWindowCommand}"/>
-                                                    <MenuItem Header="{Binding [act_open], Source={StaticResource Loc}}" Command="{Binding OpenCommand}"/>
-                                                    <MenuItem Header="{Binding [act_open_folder], Source={StaticResource Loc}}" Command="{Binding OpenFolderCommand}"/>
-                                                    <Separator/>
-                                                    <MenuItem Header="{Binding [act_remove], Source={StaticResource Loc}}" Command="{Binding RemoveCommand}"/>
-                                                    <MenuItem Header="{Binding [act_delete], Source={StaticResource Loc}}" Command="{Binding DeleteFileCommand}"/>
-                                                </ContextMenu>
-                                            </Grid.ContextMenu>
-
                                             <!-- ==================== A) SINGLE FILE COMPACT ROW (~38px) ==================== -->
-                                            <Grid Visibility="{Binding IsSingleItem, Converter={StaticResource BoolToVis}}">
+                                            <Grid Visibility="{Binding IsSingleItem, Converter={StaticResource BoolToVis}}"
+                                                  Background="Transparent">
+                                                <Grid.ContextMenu>
+                                                    <ContextMenu>
+                                                        <MenuItem Header="{Binding [act_progress_win], Source={StaticResource Loc}}" Command="{Binding OpenProgressWindowCommand}"/>
+                                                        <MenuItem Header="{Binding [act_open], Source={StaticResource Loc}}" Command="{Binding OpenCommand}"/>
+                                                        <MenuItem Header="{Binding [act_open_folder], Source={StaticResource Loc}}" Command="{Binding OpenFolderCommand}"/>
+                                                        <Separator/>
+                                                        <MenuItem Header="{Binding [act_remove], Source={StaticResource Loc}}" Command="{Binding RemoveCommand}"/>
+                                                        <MenuItem Header="{Binding [act_delete], Source={StaticResource Loc}}" Command="{Binding DeleteFileCommand}"/>
+                                                    </ContextMenu>
+                                                </Grid.ContextMenu>
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="28"/>
                                                     <ColumnDefinition Width="32"/>
@@ -591,7 +591,16 @@
                                             <!-- ==================== B) EXPANDABLE PLAYLIST GROUP CONTAINER ==================== -->
                                             <StackPanel Visibility="{Binding IsPlaylistGroup, Converter={StaticResource BoolToVis}}">
                                                 <!-- Playlist Header Row -->
-                                                <Grid>
+                                                <Grid Background="Transparent">
+                                                    <Grid.ContextMenu>
+                                                        <ContextMenu>
+                                                            <MenuItem Header="{Binding [act_progress_win], Source={StaticResource Loc}}" Command="{Binding OpenProgressWindowCommand}"/>
+                                                            <MenuItem Header="{Binding [act_open_folder], Source={StaticResource Loc}}" Command="{Binding OpenFolderCommand}"/>
+                                                            <Separator/>
+                                                            <MenuItem Header="{Binding [act_remove], Source={StaticResource Loc}}" Command="{Binding RemoveCommand}"/>
+                                                            <MenuItem Header="{Binding [act_delete], Source={StaticResource Loc}}" Command="{Binding DeleteFileCommand}"/>
+                                                        </ContextMenu>
+                                                    </Grid.ContextMenu>
                                                     <Grid.ColumnDefinitions>
                                                         <ColumnDefinition Width="28"/>
                                                         <ColumnDefinition Width="32"/>
@@ -709,7 +718,18 @@
                                                             <ItemsControl.ItemTemplate>
                                                                 <DataTemplate>
                                                                     <Border BorderBrush="{DynamicResource BorderSoft}" BorderThickness="0,0,0,1"
+                                                                            Background="Transparent"
                                                                             Padding="2,4">
+                                                                        <Border.ContextMenu>
+                                                                            <ContextMenu>
+                                                                                <MenuItem Header="{Binding [act_progress_win], Source={StaticResource Loc}}" Command="{Binding OpenProgressWindowCommand}"/>
+                                                                                <MenuItem Header="{Binding [act_open], Source={StaticResource Loc}}" Command="{Binding OpenCommand}"/>
+                                                                                <MenuItem Header="{Binding [act_open_folder], Source={StaticResource Loc}}" Command="{Binding OpenFolderCommand}"/>
+                                                                                <Separator/>
+                                                                                <MenuItem Header="{Binding [act_remove], Source={StaticResource Loc}}" Command="{Binding RemoveCommand}"/>
+                                                                                <MenuItem Header="{Binding [act_delete], Source={StaticResource Loc}}" Command="{Binding DeleteFileCommand}"/>
+                                                                            </ContextMenu>
+                                                                        </Border.ContextMenu>
                                                                         <Grid>
                                                                             <Grid.ColumnDefinitions>
                                                                                 <ColumnDefinition Width="26"/>
@@ -972,7 +992,7 @@
                                         <TextBlock FontWeight="SemiBold" VerticalAlignment="Center"
                                                    Text="{Binding [set_speed_limit], Source={StaticResource Loc}}"/>
                                         <TextBox Grid.Column="1" Style="{StaticResource NahrTextBox}"
-                                                 Text="{Binding SpeedLimitKBps, UpdateSourceTrigger=PropertyChanged}"/>
+                                                 Text="{Binding SpeedLimitKBpsText, UpdateSourceTrigger=PropertyChanged}"/>
                                     </Grid>
                                 </StackPanel>
                             </Border>

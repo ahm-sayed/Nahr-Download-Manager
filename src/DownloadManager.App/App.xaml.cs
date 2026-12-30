@@ -210,27 +210,35 @@ public partial class App : Application
             var currentPid = Environment.ProcessId;
             if (wrongDesktopPid is null)
             {
-                foreach (var proc in Process.GetProcessesByName("Nahr"))
+                var procs = Process.GetProcessesByName("Nahr");
+                try
                 {
-                    if (proc.Id == currentPid) continue;
-                    try
+                    foreach (var proc in procs)
                     {
-                        proc.Refresh();
-                        if (proc.Responding && proc.MainWindowHandle != IntPtr.Zero)
+                        if (proc.Id == currentPid) continue;
+                        try
                         {
-                            ShowWindow(proc.MainWindowHandle, IsIconic(proc.MainWindowHandle) ? SwRestore : SwShow);
-                            BringWindowToTop(proc.MainWindowHandle);
-                            SetForegroundWindow(proc.MainWindowHandle);
-                            recovered = true;
-                            break;
+                            proc.Refresh();
+                            if (proc.Responding && proc.MainWindowHandle != IntPtr.Zero)
+                            {
+                                ShowWindow(proc.MainWindowHandle, IsIconic(proc.MainWindowHandle) ? SwRestore : SwShow);
+                                BringWindowToTop(proc.MainWindowHandle);
+                                SetForegroundWindow(proc.MainWindowHandle);
+                                recovered = true;
+                                break;
+                            }
+                            if (!proc.Responding)
+                            {
+                                proc.Kill(entireProcessTree: true);
+                                proc.WaitForExit(1500);
+                            }
                         }
-                        if (!proc.Responding)
-                        {
-                            proc.Kill(entireProcessTree: true);
-                            proc.WaitForExit(1500);
-                        }
+                        catch { }
                     }
-                    catch { }
+                }
+                finally
+                {
+                    foreach (var proc in procs) proc.Dispose();
                 }
             }
 
@@ -421,17 +429,20 @@ public partial class App : Application
             var existing = _downloadWindows.FirstOrDefault(w => w.Session.BoundDownloadId == existingId);
             if (existing is not null)
             {
+                session.Dispose();
                 existing.BringToFront();
                 return;
             }
         }
-        else if (session.IsPreDownload && !string.IsNullOrWhiteSpace(session.Url))
+        else if (session.IsPreDownload && !string.IsNullOrWhiteSpace(session.OriginalRequestUrl))
         {
-            // Avoid stacking duplicate Pre-Download prompt windows for the exact same URL
+            // Avoid stacking duplicate Pre-Download prompt windows for the exact same original URL
             var existingPrompt = _downloadWindows.FirstOrDefault(w =>
-                w.Session.IsPreDownload && string.Equals(w.Session.Url, session.Url, StringComparison.OrdinalIgnoreCase));
+                w.Session.IsPreDownload &&
+                string.Equals(w.Session.OriginalRequestUrl, session.OriginalRequestUrl, StringComparison.OrdinalIgnoreCase));
             if (existingPrompt is not null)
             {
+                session.Dispose();
                 existingPrompt.BringToFront();
                 return;
             }
@@ -470,18 +481,22 @@ public partial class App : Application
         if (_window.WindowState == WindowState.Minimized)
             _window.WindowState = WindowState.Normal;
 
-        // Guard against off-screen coordinates or monitors smaller than default size (e.g. 150% laptop scaling)
+        // Guard against off-screen coordinates across all monitors (VirtualScreen) or monitors smaller than default size.
         var work = SystemParameters.WorkArea;
+        var vLeft = SystemParameters.VirtualScreenLeft;
+        var vTop = SystemParameters.VirtualScreenTop;
+        var vRight = vLeft + SystemParameters.VirtualScreenWidth;
+        var vBottom = vTop + SystemParameters.VirtualScreenHeight;
         if (_window.ActualWidth > work.Width || _window.Width > work.Width)
             _window.Width = Math.Max(_window.MinWidth, work.Width - 32);
         if (_window.ActualHeight > work.Height || _window.Height > work.Height)
             _window.Height = Math.Max(_window.MinHeight, work.Height - 24);
-        if (double.IsNaN(_window.Left) || _window.Left < work.Left - 80 || _window.Left > work.Right - 100)
+        if (double.IsNaN(_window.Left) || _window.Left < vLeft - 80 || _window.Left > vRight - 100)
         {
             _window.WindowStartupLocation = WindowStartupLocation.Manual;
             _window.Left = work.Left + Math.Max(0, (work.Width - _window.Width) / 2);
         }
-        if (double.IsNaN(_window.Top) || _window.Top < work.Top - 40 || _window.Top > work.Bottom - 80)
+        if (double.IsNaN(_window.Top) || _window.Top < vTop - 40 || _window.Top > vBottom - 80)
         {
             _window.WindowStartupLocation = WindowStartupLocation.Manual;
             _window.Top = work.Top + Math.Max(0, (work.Height - _window.Height) / 2);
@@ -617,6 +632,7 @@ public partial class App : Application
             _viewModel.NotificationsEnabled = model.ShowNotifications != 0;
             _viewModel.Notifications = _tray;
         }
+        _tray?.SetTooltip(loc.Lookup("app_name"));
 
         // Sync Windows sign-in background startup & browser Native Messaging Host (HKCU only).
         WindowsIntegration.SyncStartWithWindows(model.StartWithWindows != 0, Environment.ProcessPath);
@@ -660,7 +676,7 @@ public partial class App : Application
         {
             _exiting = true;
 
-            try { _floatingTracker?.Close(); } catch { }
+            try { _floatingTracker?.CloseForShutdown(); } catch { }
             _floatingTracker = null;
 
             foreach (var win in _downloadWindows.ToList())

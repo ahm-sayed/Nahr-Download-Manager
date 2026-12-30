@@ -14,6 +14,7 @@ public sealed class SettingsViewModel : ObservableObject
     private int _connections = 8;
     private int _maxConcurrent = 3;
     private long _speedLimit;
+    private string _speedLimitText = "0";
     private int _autoResume = 0;
     private int _monitorClipboard = 0;
     private int _minimizeToTray = 1;
@@ -46,7 +47,46 @@ public sealed class SettingsViewModel : ObservableObject
     public string DownloadDirectory { get => _directory; set => Set(ref _directory, value); }
     public int Connections { get => _connections; set => Set(ref _connections, value); }
     public int MaxConcurrentDownloads { get => _maxConcurrent; set => Set(ref _maxConcurrent, value); }
-    public long SpeedLimitKBps { get => _speedLimit; set => Set(ref _speedLimit, value); }
+    public long SpeedLimitKBps
+    {
+        get => _speedLimit;
+        set
+        {
+            var clamped = Math.Max(0, value);
+            if (Set(ref _speedLimit, clamped))
+            {
+                var nextText = clamped.ToString();
+                if (!string.Equals(_speedLimitText, nextText, StringComparison.Ordinal))
+                {
+                    _speedLimitText = nextText;
+                    OnPropertyChanged(nameof(SpeedLimitKBpsText));
+                }
+            }
+        }
+    }
+
+    /// <summary>TextBox-friendly binding so clearing the box resets the speed limit to 0 (unlimited).</summary>
+    public string SpeedLimitKBpsText
+    {
+        get => _speedLimitText;
+        set
+        {
+            var raw = value ?? "";
+            if (!Set(ref _speedLimitText, raw)) return;
+            var trimmed = raw.Trim();
+            if (trimmed.Length == 0)
+            {
+                if (Set(ref _speedLimit, 0L, nameof(SpeedLimitKBps)))
+                    OnPropertyChanged(nameof(SpeedLimitKBps));
+                return;
+            }
+            if (long.TryParse(trimmed, out var parsed) && parsed >= 0)
+            {
+                if (Set(ref _speedLimit, parsed, nameof(SpeedLimitKBps)))
+                    OnPropertyChanged(nameof(SpeedLimitKBps));
+            }
+        }
+    }
     public int AutoResumeDownloads { get => _autoResume; set { if (Set(ref _autoResume, value)) OnPropertyChanged(nameof(AutoResumeBool)); } }
     public int MonitorClipboard { get => _monitorClipboard; set { if (Set(ref _monitorClipboard, value)) OnPropertyChanged(nameof(MonitorClipboardBool)); } }
     public int MinimizeToTray { get => _minimizeToTray; set { if (Set(ref _minimizeToTray, value)) OnPropertyChanged(nameof(MinimizeToTrayBool)); } }

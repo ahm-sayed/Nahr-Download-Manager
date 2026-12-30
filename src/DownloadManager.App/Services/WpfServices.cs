@@ -31,8 +31,14 @@ public sealed class WindowsShell : IShellService
 
     public void OpenFolder(string path)
     {
-        if (File.Exists(path)) TryStart(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
-        else TryStart(new ProcessStartInfo(path) { UseShellExecute = true });
+        if (File.Exists(path))
+        {
+            TryStart(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
+            return;
+        }
+        var target = Directory.Exists(path) ? path : Path.GetDirectoryName(path);
+        if (!string.IsNullOrWhiteSpace(target) && Directory.Exists(target))
+            TryStart(new ProcessStartInfo(target) { UseShellExecute = true });
     }
 
     public string? PickFolder(string? initialDirectory)

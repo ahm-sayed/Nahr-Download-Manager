@@ -15,16 +15,19 @@ public interface IDownloadActions
     Task PauseAsync(DownloadItemViewModel item);
     Task CancelAsync(DownloadItemViewModel item);
     Task RemoveAsync(DownloadItemViewModel item, bool deleteFile);
+    Task RemoveManyAsync(IReadOnlyList<DownloadItemViewModel> items, bool deleteFile);
     void Open(DownloadItemViewModel item);
     void OpenFolder(DownloadItemViewModel item);
     void ShowProgressWindow(DownloadItemViewModel item);
     void OnItemCheckedChanged(DownloadItemViewModel item);
 }
 
-public sealed class DownloadItemViewModel : ObservableObject
+public sealed class DownloadItemViewModel : ObservableObject, IDisposable
 {
     private readonly Localizer _loc;
     private readonly IDownloadActions _actions;
+    private readonly System.ComponentModel.PropertyChangedEventHandler _onLocChanged;
+    private bool _disposed;
     private DownloadStatus _status;
     private long _downloaded;
     private long? _total;
@@ -44,7 +47,7 @@ public sealed class DownloadItemViewModel : ObservableObject
         Id = snapshot.Id;
         IsPlaylistGroup = false;
 
-        loc.PropertyChanged += (_, e) =>
+        _onLocChanged = (_, e) =>
         {
             if (e.PropertyName == "Item[]")
             {
@@ -52,6 +55,7 @@ public sealed class DownloadItemViewModel : ObservableObject
                 OnPropertyChanged(string.Empty);
             }
         };
+        loc.PropertyChanged += _onLocChanged;
 
         StartCommand = new AsyncRelayCommand(() => actions.StartAsync(this), () => CanStart);
         PauseCommand = new AsyncRelayCommand(() => actions.PauseAsync(this), () => CanPause);
@@ -79,10 +83,11 @@ public sealed class DownloadItemViewModel : ObservableObject
         CategoryKey = "Video";
         CreatedAt = DateTimeOffset.UtcNow;
 
-        loc.PropertyChanged += (_, e) =>
+        _onLocChanged = (_, e) =>
         {
             if (e.PropertyName == "Item[]") OnPropertyChanged(string.Empty);
         };
+        loc.PropertyChanged += _onLocChanged;
 
         StartCommand = new AsyncRelayCommand(async () =>
         {
@@ -102,17 +107,9 @@ public sealed class DownloadItemViewModel : ObservableObject
                 await actions.CancelAsync(c).ConfigureAwait(true);
         }, () => CanCancel);
 
-        RemoveCommand = new AsyncRelayCommand(async () =>
-        {
-            foreach (var c in Children.ToList())
-                await actions.RemoveAsync(c, deleteFile: false).ConfigureAwait(true);
-        });
+        RemoveCommand = new AsyncRelayCommand(() => actions.RemoveManyAsync(Children.ToList(), deleteFile: false));
 
-        DeleteFileCommand = new AsyncRelayCommand(async () =>
-        {
-            foreach (var c in Children.ToList())
-                await actions.RemoveAsync(c, deleteFile: true).ConfigureAwait(true);
-        }, () => Children.Any(c => c.CanOpen));
+        DeleteFileCommand = new AsyncRelayCommand(() => actions.RemoveManyAsync(Children.Where(c => c.CanOpen).ToList(), deleteFile: true), () => Children.Any(c => c.CanOpen));
 
         OpenCommand = new RelayCommand(() => IsExpanded = !IsExpanded);
         OpenFolderCommand = new RelayCommand(() =>
@@ -440,5 +437,12 @@ public sealed class DownloadItemViewModel : ObservableObject
         foreach (var c in new[] { StartCommand, PauseCommand, CancelCommand, DeleteFileCommand })
             (c as AsyncRelayCommand)?.RaiseCanExecuteChanged();
         (OpenCommand as RelayCommand)?.RaiseCanExecuteChanged();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _loc.PropertyChanged -= _onLocChanged;
     }
 }

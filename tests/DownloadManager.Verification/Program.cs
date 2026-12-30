@@ -14,6 +14,7 @@ var tests = UnitTests.All()
     .Concat(WiringTests.All())
     .Concat(ClipboardTests.All())
     .Concat(YouTubeAndExtensionTests.All())
+    .Concat(AuditRegressionTests.All())
     .Where(t => filter is null || t.Name.Contains(filter, StringComparison.OrdinalIgnoreCase))
     .ToList();
 

@@ -11,7 +11,7 @@ public static class SegmentPlanner
         if (totalBytes <= 0) return list;
 
         var minSize = Math.Max(1, minSegmentSize);
-        var byMinSize = (totalBytes + minSize - 1) / minSize;
+        var byMinSize = Math.Max(1L, totalBytes / minSize);
         var count = (int)Math.Max(1, Math.Min(EngineOptions.ClampConnections(connections), byMinSize));
 
         var baseLength = totalBytes / count;

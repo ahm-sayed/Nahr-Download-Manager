@@ -65,6 +65,7 @@ public sealed class ExtensionServer : IAsyncDisposable
         if (_disposed) throw new ObjectDisposedException(nameof(ExtensionServer));
         if (IsRunning) return;
 
+        _cts?.Dispose();
         _listener.Prefixes.Clear();
         _listener.Prefixes.Add($"http://127.0.0.1:{Port}/");
         _listener.Start();
@@ -80,6 +81,7 @@ public sealed class ExtensionServer : IAsyncDisposable
 
         _cts?.Cancel();
         try { _listener.Stop(); } catch { /* already stopped */ }
+        try { _listener.Close(); } catch { /* release HTTP.SYS handle */ }
         if (_loop is not null)
         {
             try { await _loop.ConfigureAwait(false); } catch { /* expected */ }
@@ -104,6 +106,17 @@ public sealed class ExtensionServer : IAsyncDisposable
         }
     }
 
+    private static bool IsAllowedExtensionOrigin(string? origin) =>
+        !string.IsNullOrWhiteSpace(origin) &&
+        (origin.StartsWith("chrome-extension://", StringComparison.OrdinalIgnoreCase) ||
+         origin.StartsWith("moz-extension://", StringComparison.OrdinalIgnoreCase) ||
+         origin.StartsWith("extension://", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsHttpUrl(string? url) =>
+        !string.IsNullOrWhiteSpace(url) &&
+        Uri.TryCreate(url, UriKind.Absolute, out var u) &&
+        (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps);
+
     private async Task HandleAsync(HttpListenerContext ctx)
     {
         try
@@ -111,15 +124,29 @@ public sealed class ExtensionServer : IAsyncDisposable
             var req = ctx.Request;
             var resp = ctx.Response;
 
-            SetCorsHeaders(resp, req);
-
             var observedOrigin = req.Headers["Origin"];
-            if (!string.IsNullOrWhiteSpace(observedOrigin)
-                && observedOrigin.StartsWith("chrome-extension://", StringComparison.OrdinalIgnoreCase))
+            var secFetchSite = req.Headers["Sec-Fetch-Site"];
+
+            // Reject cross-site requests from ordinary web pages so arbitrary websites cannot
+            // trigger downloads, hijack window focus, or dequeue private browser fallback URLs.
+            if (!string.IsNullOrWhiteSpace(observedOrigin))
             {
-                ExtensionOriginObserved?.Invoke(this, observedOrigin);
+                if (!IsAllowedExtensionOrigin(observedOrigin))
+                {
+                    await WriteJsonAsync(resp, 403, """{"error":"forbidden origin"}""").ConfigureAwait(false);
+                    return;
+                }
+                SetCorsHeaders(resp, observedOrigin);
+                if (observedOrigin.StartsWith("chrome-extension://", StringComparison.OrdinalIgnoreCase))
+                    ExtensionOriginObserved?.Invoke(this, observedOrigin);
             }
-            else if (req.QueryString["extId"] is { Length: 32 } extId)
+            else if (string.Equals(secFetchSite, "cross-site", StringComparison.OrdinalIgnoreCase))
+            {
+                await WriteJsonAsync(resp, 403, """{"error":"forbidden cross-site request"}""").ConfigureAwait(false);
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(observedOrigin) && req.QueryString["extId"] is { Length: 32 } extId)
             {
                 ExtensionOriginObserved?.Invoke(this, extId);
             }
@@ -175,22 +202,47 @@ public sealed class ExtensionServer : IAsyncDisposable
         catch (Exception ex)
         {
             _log.LogError(ex, "Error handling extension request");
-            try { ctx.Response.StatusCode = 500; ctx.Response.Close(); } catch { /* best effort */ }
+            try { ctx.Response.StatusCode = 500; } catch { /* headers may already have been sent */ }
+            try { ctx.Response.Close(); } catch { try { ctx.Response.Abort(); } catch { } }
         }
     }
 
+    private const int MaxRequestBodyBytes = 1_000_000;
+
     private async Task HandleAddAsync(HttpListenerRequest req, HttpListenerResponse resp)
     {
-        if (req.ContentLength64 > 1_000_000)
+        if (req.ContentLength64 > MaxRequestBodyBytes)
         {
             await WriteJsonAsync(resp, 413, """{"error":"request too large"}""").ConfigureAwait(false);
             return;
         }
 
         string body;
-        using (var reader = new System.IO.StreamReader(req.InputStream, Encoding.UTF8))
+        using (var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+        using (var ms = new MemoryStream())
         {
-            body = await reader.ReadToEndAsync().ConfigureAwait(false);
+            var buf = new byte[16384];
+            var total = 0;
+            try
+            {
+                int read;
+                while ((read = await req.InputStream.ReadAsync(buf.AsMemory(0, buf.Length), timeoutCts.Token).ConfigureAwait(false)) > 0)
+                {
+                    total += read;
+                    if (total > MaxRequestBodyBytes)
+                    {
+                        await WriteJsonAsync(resp, 413, """{"error":"request too large"}""").ConfigureAwait(false);
+                        return;
+                    }
+                    ms.Write(buf, 0, read);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                await WriteJsonAsync(resp, 408, """{"error":"request timeout"}""").ConfigureAwait(false);
+                return;
+            }
+            body = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
         }
 
         ExtensionDownloadRequest? dlReq;
@@ -220,13 +272,22 @@ public sealed class ExtensionServer : IAsyncDisposable
             return;
         }
 
-        // Filter valid HTTP(S) quality candidates if supplied
+        // Validate auxiliary URLs so non-http(s) schemes can never propagate downstream.
+        if (!IsHttpUrl(dlReq.MasterUrl)) dlReq.MasterUrl = null;
+        if (!IsHttpUrl(dlReq.SelectedQualityUrl)) dlReq.SelectedQualityUrl = null;
+        if (!IsHttpUrl(dlReq.Referrer)) dlReq.Referrer = null;
+
+        // Filter valid HTTP(S) quality candidates if supplied (guarding against null array entries).
         if (dlReq.Qualities is { Count: > 0 })
         {
-            dlReq.Qualities = dlReq.Qualities
-                .Where(q => Uri.TryCreate(q.Url, UriKind.Absolute, out var qu) &&
-                            (qu.Scheme == Uri.UriSchemeHttp || qu.Scheme == Uri.UriSchemeHttps))
-                .ToList();
+            var valid = new List<ExtensionMediaOption>(dlReq.Qualities.Count);
+            foreach (var q in dlReq.Qualities)
+            {
+                if (q is null || !IsHttpUrl(q.Url)) continue;
+                if (!IsHttpUrl(q.AudioUrl)) q.AudioUrl = null;
+                valid.Add(q);
+            }
+            dlReq.Qualities = valid;
         }
 
         _log.LogInformation("Extension sent download request: host={Host} mediaType={MediaType}", uri.Host, dlReq.MediaType ?? "file");
@@ -235,14 +296,13 @@ public sealed class ExtensionServer : IAsyncDisposable
         await WriteJsonAsync(resp, 200, """{"status":"accepted"}""").ConfigureAwait(false);
     }
 
-    private static void SetCorsHeaders(HttpListenerResponse resp, HttpListenerRequest req)
+    private static void SetCorsHeaders(HttpListenerResponse resp, string allowedOrigin)
     {
-        var origin = req.Headers["Origin"] ?? "*";
-        resp.AddHeader("Access-Control-Allow-Origin", origin);
+        resp.AddHeader("Access-Control-Allow-Origin", allowedOrigin);
         resp.AddHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         resp.AddHeader("Access-Control-Allow-Headers", "Content-Type");
         resp.AddHeader("Access-Control-Max-Age", "86400");
-        resp.AddHeader("Access-Control-Allow-Private-Network", "true");
+        resp.AddHeader("Vary", "Origin");
     }
 
     private static async Task WriteJsonAsync(HttpListenerResponse resp, int status, string json)

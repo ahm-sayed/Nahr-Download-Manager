@@ -12,14 +12,30 @@ namespace DownloadManager.Engine;
 /// <summary>Orchestrates many downloads: add, start, pause, cancel, recover, limits and concurrency.</summary>
 public sealed class DownloadEngine : IDownloadEngine
 {
-    private enum StopReason { None, Pause, Cancel, Shutdown }
+    // Ordered by monotonic precedence: Cancel > Shutdown > Pause > None
+    private enum StopReason { None = 0, Pause = 1, Shutdown = 2, Cancel = 3 }
 
     /// <summary>One requested start: queued or running. Shared by the queue wait and the run itself.</summary>
     private sealed class StartTicket
     {
+        private int _reason;
         public required CancellationTokenSource Cts { get; init; }
         public required TaskCompletionSource Completion { get; init; }
-        public StopReason Reason;
+        public volatile bool DeletePartialFile = true;
+
+        public StopReason Reason => (StopReason)Volatile.Read(ref _reason);
+
+        /// <summary>Raises the stop reason monotonically (Cancel cannot be downgraded to Pause/Shutdown).</summary>
+        public void RequestStop(StopReason next)
+        {
+            var desired = (int)next;
+            while (true)
+            {
+                var current = Volatile.Read(ref _reason);
+                if (current >= desired) return;
+                if (Interlocked.CompareExchange(ref _reason, desired, current) == current) return;
+            }
+        }
     }
 
     private sealed class ActiveRun
@@ -27,7 +43,7 @@ public sealed class DownloadEngine : IDownloadEngine
         public required StartTicket Ticket { get; init; }
         public required TokenBucketSpeedLimiter Limiter { get; init; }
         public IDisposable? QueueSlot;
-        public StopReason Reason { get => Ticket.Reason; set => Ticket.Reason = value; }
+        public StopReason Reason => Ticket.Reason;
     }
 
     private readonly IDownloadStore _store;
@@ -80,9 +96,9 @@ public sealed class DownloadEngine : IDownloadEngine
 
     // ------------------------------------------------------------------ queries
 
-    public DownloadItem? Get(Guid id) => _items.TryGetValue(id, out var i) ? i.Snapshot() : null;
+    public DownloadItem? Get(Guid id) => _items.TryGetValue(id, out var i) ? i.SanitisedSnapshot() : null;
 
-    public IReadOnlyList<DownloadItem> GetAll() => _items.Values.Select(i => i.Snapshot()).OrderBy(i => i.CreatedAt).ToList();
+    public IReadOnlyList<DownloadItem> GetAll() => _items.Values.Select(i => i.SanitisedSnapshot()).OrderBy(i => i.CreatedAt).ToList();
 
     // ------------------------------------------------------------------ add
 
@@ -149,6 +165,12 @@ public sealed class DownloadEngine : IDownloadEngine
         {
             try
             {
+                var probeExtra = request.ExtraHeaders is { Count: > 0 } ? new Dictionary<string, string>(request.ExtraHeaders) : null;
+                if (!string.IsNullOrWhiteSpace(request.Origin))
+                {
+                    probeExtra ??= new Dictionary<string, string>();
+                    probeExtra["Origin"] = request.Origin!;
+                }
                 var carrier = new DownloadItem
                 {
                     Url = uri.AbsoluteUri,
@@ -156,7 +178,7 @@ public sealed class DownloadEngine : IDownloadEngine
                     Referer = string.IsNullOrWhiteSpace(request.Referer) ? null : request.Referer,
                     Accept = string.IsNullOrWhiteSpace(request.Accept) ? null : request.Accept,
                     AcceptLanguage = string.IsNullOrWhiteSpace(request.AcceptLanguage) ? null : request.AcceptLanguage,
-                    ExtraHeaders = request.ExtraHeaders,
+                    ExtraHeaders = probeExtra,
                 };
                 probe = await HttpProbe.ProbeAsync(_http, uri, _options.ResponseHeadersTimeout, ct, carrier).ConfigureAwait(false);
             }
@@ -172,9 +194,10 @@ public sealed class DownloadEngine : IDownloadEngine
         }
 
         var name = PathSafety.SanitizeFileName(request.FileName ?? probe?.FileName ?? HttpProbe.FileNameFromUri(uri));
-        if (request.FileName is null && probe?.FileName is null && HttpProbe.FileNameFromUri(uri) is not null)
+        if (request.FileName is null && probe?.FileName is null)
             name = HttpProbe.AddInferredExtension(name, probe?.ContentType);
 
+        var isHls = request.IsHlsStream || HlsStreamService.LooksLikeHlsUrl(uri.AbsoluteUri);
         DownloadItem item;
         lock (_addLock)
         {
@@ -199,6 +222,13 @@ public sealed class DownloadEngine : IDownloadEngine
                 ContentType = probe?.ContentType,
                 Connections = EngineOptions.ClampConnections(request.Connections ?? _options.DefaultConnections),
                 SpeedLimitBytesPerSecond = Math.Max(0, request.SpeedLimitBytesPerSecond),
+                Priority = request.Priority,
+                IsHlsStream = isHls,
+                HlsOrigin = isHls ? request.Origin : null,
+                HlsCompanionAudioUrl = isHls ? request.CompanionAudioUrl : null,
+                HlsAudioOnly = isHls && request.ExtractAudioOnly,
+                HlsAudioExt = isHls ? request.AudioFormatExt : null,
+                HlsAudioBitrateKbps = isHls ? request.AudioBitrateKbps : 0,
                 GroupId = string.IsNullOrWhiteSpace(request.GroupId) ? null : request.GroupId,
                 GroupTitle = string.IsNullOrWhiteSpace(request.GroupTitle) ? null : request.GroupTitle,
                 // Per-download HTTP headers. Supplied by the user (or later by the browser extension) only —
@@ -211,7 +241,7 @@ public sealed class DownloadEngine : IDownloadEngine
             };
             _items[item.Id] = item;
             if (request.PostProcessAsync is not null) _postProcessors[item.Id] = request.PostProcessAsync;
-            if (request.IsHlsStream || HlsStreamService.LooksLikeHlsUrl(uri.AbsoluteUri))
+            if (isHls)
                 _hlsConfigs[item.Id] = new HlsRunConfig(
                     request.Origin,
                     request.CompanionAudioUrl,
@@ -221,10 +251,20 @@ public sealed class DownloadEngine : IDownloadEngine
                     request.AudioBitrateKbps);
         }
 
-        await _store.SaveAsync(item.SanitisedSnapshot(), ct).ConfigureAwait(false);
+        try
+        {
+            await _store.SaveAsync(item.SanitisedSnapshot(), ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            _items.TryRemove(item.Id, out _);
+            _postProcessors.TryRemove(item.Id, out _);
+            _hlsConfigs.TryRemove(item.Id, out _);
+            throw;
+        }
         StatusChanged?.Invoke(this, item.SanitisedSnapshot());
 
-        return item.Snapshot();
+        return item.SanitisedSnapshot();
     }
 
     // ------------------------------------------------------------------ start / pause / cancel
@@ -236,12 +276,15 @@ public sealed class DownloadEngine : IDownloadEngine
     /// </summary>
     public async Task StartAsync(Guid id, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         var item = RequireItem(id);
-        if (item.Status == DownloadStatus.Completed) return;
 
         StartTicket ticket;
+        bool needQueueTransition;
         lock (_startLock)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (item.Status == DownloadStatus.Completed) return;
             if (_starts.ContainsKey(id)) return;                      // already queued or running
 
             ticket = new StartTicket
@@ -250,16 +293,32 @@ public sealed class DownloadEngine : IDownloadEngine
                 Completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
             };
             _starts[id] = ticket;
+            item.ErrorMessage = null;
+            item.StatusCode = null;
+            item.NeedsHtmlWarning = null;
+            needQueueTransition = item.Status != DownloadStatus.Queued;
+            if (needQueueTransition)
+            {
+                DownloadStateMachine.EnsureTransition(item.Status, DownloadStatus.Queued);
+                item.Status = DownloadStatus.Queued;
+            }
         }
 
         try
         {
-            if (item.Status != DownloadStatus.Queued) await TransitionAsync(item, DownloadStatus.Queued).ConfigureAwait(false);
-            item.ErrorMessage = null;
+            if (needQueueTransition)
+            {
+                try { await _store.SaveAsync(item.SanitisedSnapshot(), ct).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _log.LogWarning(ex, "Could not persist state of {Name}", item.FileName);
+                }
+                StatusChanged?.Invoke(this, item.SanitisedSnapshot());
+            }
         }
         catch
         {
-            _starts.TryRemove(id, out _);
+            lock (_startLock) _starts.TryRemove(id, out _);
             ticket.Cts.Dispose();
             ticket.Completion.TrySetResult();
             throw;
@@ -270,45 +329,77 @@ public sealed class DownloadEngine : IDownloadEngine
 
     public async Task PauseAsync(Guid id)
     {
-        if (_runs.TryGetValue(id, out var run))
+        StartTicket? ticket = null;
+        DownloadItem? idleItem = null;
+        lock (_startLock)
         {
-            run.Reason = StopReason.Pause;
-            CancelQuietly(run.Ticket);
-            await run.Ticket.Completion.Task.ConfigureAwait(false);
+            if (_runs.TryGetValue(id, out var run))
+            {
+                ticket = run.Ticket;
+                ticket.RequestStop(StopReason.Pause);
+            }
+            else if (_starts.TryGetValue(id, out var queued))
+            {
+                ticket = queued;
+                ticket.RequestStop(StopReason.Pause);
+            }
+            else if (_items.TryGetValue(id, out var item) && DownloadStateMachine.CanTransition(item.Status, DownloadStatus.Paused))
+            {
+                DownloadStateMachine.EnsureTransition(item.Status, DownloadStatus.Paused);
+                item.Status = DownloadStatus.Paused;
+                idleItem = item;
+            }
         }
-        else if (_starts.TryGetValue(id, out var queued))
+
+        if (ticket is not null)
         {
-            queued.Reason = StopReason.Pause;                          // still waiting for a queue slot
-            CancelQuietly(queued);
-            await queued.Completion.Task.ConfigureAwait(false);
+            CancelQuietly(ticket);
+            await ticket.Completion.Task.ConfigureAwait(false);
         }
-        else if (_items.TryGetValue(id, out var item) && DownloadStateMachine.CanTransition(item.Status, DownloadStatus.Paused))
+        else if (idleItem is not null)
         {
-            await TransitionAsync(item, DownloadStatus.Paused).ConfigureAwait(false);
+            await PersistAndNotifyAsync(idleItem).ConfigureAwait(false);
         }
     }
 
     public async Task CancelAsync(Guid id, bool deletePartialFile = true)
     {
         var item = RequireItem(id);
-        if (_runs.TryGetValue(id, out var run))
+        StartTicket? ticket = null;
+        var transitionedIdle = false;
+
+        lock (_startLock)
         {
-            run.Reason = StopReason.Cancel;
-            CancelQuietly(run.Ticket);
-            await run.Ticket.Completion.Task.ConfigureAwait(false);
-            return;
+            if (_runs.TryGetValue(id, out var run))
+            {
+                ticket = run.Ticket;
+                ticket.DeletePartialFile = deletePartialFile;
+                ticket.RequestStop(StopReason.Cancel);
+            }
+            else if (_starts.TryGetValue(id, out var queued))
+            {
+                ticket = queued;
+                ticket.DeletePartialFile = deletePartialFile;
+                ticket.RequestStop(StopReason.Cancel);
+            }
+            else if (DownloadStateMachine.CanTransition(item.Status, DownloadStatus.Cancelled))
+            {
+                if (deletePartialFile) DiscardPartialData(item);
+                DownloadStateMachine.EnsureTransition(item.Status, DownloadStatus.Cancelled);
+                item.Status = DownloadStatus.Cancelled;
+                transitionedIdle = true;
+            }
         }
-        if (_starts.TryGetValue(id, out var queued))
+
+        if (ticket is not null)
         {
-            queued.Reason = StopReason.Cancel;
-            CancelQuietly(queued);
-            await queued.Completion.Task.ConfigureAwait(false);
+            CancelQuietly(ticket);
+            await ticket.Completion.Task.ConfigureAwait(false);
             return;
         }
 
-        if (!DownloadStateMachine.CanTransition(item.Status, DownloadStatus.Cancelled)) return;
-        if (deletePartialFile) DiscardPartialData(item);
-        await TransitionAsync(item, DownloadStatus.Cancelled).ConfigureAwait(false);
+        if (transitionedIdle)
+            await PersistAndNotifyAsync(item).ConfigureAwait(false);
     }
 
     public async Task RemoveAsync(Guid id, bool deleteFile)
@@ -322,6 +413,7 @@ public sealed class DownloadEngine : IDownloadEngine
         _items.TryRemove(id, out _);
         _postProcessors.TryRemove(id, out _);
         _hlsConfigs.TryRemove(id, out _);
+        _queueManager.ForgetItem(id);
         await _store.DeleteAsync(id).ConfigureAwait(false);
     }
 
@@ -371,18 +463,29 @@ public sealed class DownloadEngine : IDownloadEngine
     public void SetSpeedLimit(Guid id, long bytesPerSecond)
     {
         var item = RequireItem(id);
-        item.SpeedLimitBytesPerSecond = Math.Max(0, bytesPerSecond);
-        if (_runs.TryGetValue(id, out var run)) run.Limiter.BytesPerSecond = item.SpeedLimitBytesPerSecond;
+        var limit = Math.Max(0, bytesPerSecond);
+        lock (_startLock)
+        {
+            item.SpeedLimitBytesPerSecond = limit;
+            if (_runs.TryGetValue(id, out var run)) run.Limiter.BytesPerSecond = limit;
+        }
     }
 
     public void SetMaxConcurrentDownloads(int count)
     {
+        if (count < 1) throw new ArgumentOutOfRangeException(nameof(count));
         _gate.SetLimit(count);
         _queueManager.SetMaxConcurrent(count);
     }
 
     public void SetQueuePaused(bool paused) => _queueManager.SetPaused(paused);
-    public void SetQueuePriority(Guid id, int priority) => _queueManager.SetPriority(id, priority);
+
+    public void SetQueuePriority(Guid id, int priority)
+    {
+        if (_items.TryGetValue(id, out var item)) item.Priority = priority;
+        _queueManager.SetPriority(id, priority);
+    }
+
     public void SetScheduledStart(Guid id, DateTimeOffset? startAt) => _queueManager.SetScheduledStart(id, startAt);
     public void SetCategoryConcurrencyLimit(string category, int? limit) => _queueManager.SetCategoryLimit(category, limit);
 
@@ -396,36 +499,45 @@ public sealed class DownloadEngine : IDownloadEngine
         try
         {
             run.QueueSlot = await _queueManager.WaitAsync(item, ticket.Cts.Token).ConfigureAwait(false);
-            lock (_startLock) _runs[item.Id] = run;
+            lock (_startLock)
+            {
+                // Sync any speed limit change that arrived while the item was waiting in the queue.
+                run.Limiter.BytesPerSecond = item.SpeedLimitBytesPerSecond;
+                _runs[item.Id] = run;
+            }
 
             await _gate.WaitAsync(ticket.Cts.Token).ConfigureAwait(false);
             acquired = true;
             var now = Interlocked.Increment(ref _active);
             InterlockedMax(ref _peakActive, now);
 
-            if (_hlsConfigs.TryGetValue(item.Id, out var hlsCfg))
+            var throttle = new BandwidthThrottle(_globalLimiter, run.Limiter);
+            var hlsCfg = ResolveHlsConfig(item);
+            if (hlsCfg is not null)
             {
-                await RunHlsJobAsync(item, hlsCfg, ticket.Cts.Token).ConfigureAwait(false);
+                await RunHlsJobAsync(item, hlsCfg, throttle, ticket.Cts.Token).ConfigureAwait(false);
             }
             else
             {
                 _postProcessors.TryGetValue(item.Id, out var postProcess);
-                var job = new DownloadJob(item, _http, _options, _store, new BandwidthThrottle(_globalLimiter, run.Limiter), _log,
+                var job = new DownloadJob(item, _http, _options, _store, throttle, _log,
                     snapshot => StatusChanged?.Invoke(this, snapshot),
                     progress => ProgressChanged?.Invoke(this, progress),
-                    postProcess);
+                    postProcess,
+                    PublishFinalFile);
                 await job.RunAsync(ticket.Cts.Token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (ticket.Cts.IsCancellationRequested)
         {
-            await FinishInterruptedAsync(item, ticket.Reason).ConfigureAwait(false);
+            await FinishInterruptedAsync(item, ticket).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             _log.LogError("Download {Name} failed: {Reason}", item.FileName, ex.Message);
             item.ErrorMessage = ex is DownloadException ? ex.Message : $"{ex.GetType().Name}: {ex.Message}";
-            if (ex is DownloadHttpException httpEx) item.StatusCode = httpEx.StatusCode;
+            var httpEx = ex as DownloadHttpException ?? ex.InnerException as DownloadHttpException;
+            if (httpEx is not null) item.StatusCode = httpEx.StatusCode;
             if (DownloadStateMachine.CanTransition(item.Status, DownloadStatus.Failed))
                 await TransitionAsync(item, DownloadStatus.Failed).ConfigureAwait(false);
         }
@@ -447,12 +559,54 @@ public sealed class DownloadEngine : IDownloadEngine
         }
     }
 
-    private async Task RunHlsJobAsync(DownloadItem item, HlsRunConfig cfg, CancellationToken ct)
+    private HlsRunConfig? ResolveHlsConfig(DownloadItem item)
+    {
+        if (_hlsConfigs.TryGetValue(item.Id, out var cfg)) return cfg;
+        if (!item.IsHlsStream && !HlsStreamService.LooksLikeHlsUrl(item.Url)) return null;
+        return new HlsRunConfig(
+            item.HlsOrigin,
+            item.HlsCompanionAudioUrl,
+            FfmpegPath: null,
+            item.HlsAudioOnly,
+            string.IsNullOrWhiteSpace(item.HlsAudioExt) ? "mp3" : item.HlsAudioExt,
+            item.HlsAudioBitrateKbps > 0 ? item.HlsAudioBitrateKbps : 192);
+    }
+
+    private string PublishFinalFile(DownloadItem item)
+    {
+        lock (_addLock)
+        {
+            var target = item.FilePath;
+            var dir = Path.GetDirectoryName(target)!;
+            Directory.CreateDirectory(dir);
+            if (File.Exists(target) ||
+                _items.Values.Any(other => other.Id != item.Id && string.Equals(other.FilePath, target, StringComparison.OrdinalIgnoreCase)))
+            {
+                target = PathSafety.GetUniqueFilePath(dir, Path.GetFileName(target),
+                    p => _items.Values.Any(other => other.Id != item.Id && string.Equals(other.FilePath, p, StringComparison.OrdinalIgnoreCase)));
+            }
+            try
+            {
+                File.Move(item.TempFilePath, target, overwrite: false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new DownloadFileException($"Could not move the finished file into place: {ex.Message}", ex);
+            }
+            item.FilePath = target;
+            item.FileName = Path.GetFileName(target);
+            return target;
+        }
+    }
+
+    private async Task RunHlsJobAsync(DownloadItem item, HlsRunConfig cfg, BandwidthThrottle throttle, CancellationToken ct)
     {
         if (DownloadStateMachine.CanTransition(item.Status, DownloadStatus.Probing))
             await TransitionAsync(item, DownloadStatus.Probing).ConfigureAwait(false);
         if (DownloadStateMachine.CanTransition(item.Status, DownloadStatus.Downloading))
             await TransitionAsync(item, DownloadStatus.Downloading).ConfigureAwait(false);
+
+        Directory.CreateDirectory(Path.GetDirectoryName(item.FilePath)!);
 
         await HlsStreamService.DownloadHlsToMp4Async(
             _http,
@@ -482,45 +636,54 @@ public sealed class DownloadEngine : IDownloadEngine
             ct,
             cfg.AudioOnly,
             cfg.AudioExt,
-            cfg.AudioBitrateKbps).ConfigureAwait(false);
+            cfg.AudioBitrateKbps,
+            item.ExtraHeaders,
+            throttle).ConfigureAwait(false);
 
-        var target = item.FilePath;
-        if (File.Exists(target))
-            target = PathSafety.GetUniqueFilePath(Path.GetDirectoryName(target)!, Path.GetFileName(target));
-        File.Move(item.TempFilePath, target, overwrite: false);
+        var target = PublishFinalFile(item);
 
         var finalBytes = new FileInfo(target).Length;
-        item.FilePath = target;
-        item.FileName = Path.GetFileName(target);
         item.TotalBytes = finalBytes;
         item.Segments = new List<SegmentInfo>();
         item.SingleStreamBytes = finalBytes;
         item.ErrorMessage = null;
+        item.StatusCode = null;
         item.CompletedAt = DateTimeOffset.UtcNow;
         await TransitionAsync(item, DownloadStatus.Completed).ConfigureAwait(false);
     }
 
-    private async Task FinishInterruptedAsync(DownloadItem item, StopReason reason)
+    private async Task FinishInterruptedAsync(DownloadItem item, StartTicket ticket)
     {
-        if (reason == StopReason.Cancel)
+        if (ticket.Reason == StopReason.Cancel)
         {
-            DiscardPartialData(item);
+            if (ticket.DeletePartialFile) DiscardPartialData(item);
             if (DownloadStateMachine.CanTransition(item.Status, DownloadStatus.Cancelled))
                 await TransitionAsync(item, DownloadStatus.Cancelled).ConfigureAwait(false);
         }
         else if (DownloadStateMachine.CanTransition(item.Status, DownloadStatus.Paused))
         {
+            // HLS segments store synthetic counts rather than byte offsets and temp files are removed on pause.
+            if (item.IsHlsStream || _hlsConfigs.ContainsKey(item.Id))
+            {
+                item.Segments = new List<SegmentInfo>();
+                item.SingleStreamBytes = 0;
+            }
             await TransitionAsync(item, DownloadStatus.Paused).ConfigureAwait(false);
         }
+    }
+
+    private async Task PersistAndNotifyAsync(DownloadItem item)
+    {
+        try { await _store.SaveAsync(item.SanitisedSnapshot()).ConfigureAwait(false); }
+        catch (Exception ex) { _log.LogWarning(ex, "Could not persist state of {Name}", item.FileName); }
+        StatusChanged?.Invoke(this, item.SanitisedSnapshot());
     }
 
     private async Task TransitionAsync(DownloadItem item, DownloadStatus to)
     {
         DownloadStateMachine.EnsureTransition(item.Status, to);
         item.Status = to;
-        try { await _store.SaveAsync(item.SanitisedSnapshot()).ConfigureAwait(false); }
-        catch (Exception ex) { _log.LogWarning(ex, "Could not persist state of {Name}", item.FileName); }
-        StatusChanged?.Invoke(this, item.Snapshot());
+        await PersistAndNotifyAsync(item).ConfigureAwait(false);
     }
 
     private static void DiscardPartialData(DownloadItem item)
@@ -547,15 +710,22 @@ public sealed class DownloadEngine : IDownloadEngine
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed) return;                  // dispose is idempotent; App and tests may both call it
-        _disposed = true;
-
-        _lifetime.Cancel();                     // reject new starts immediately
-
-        var pending = new List<Task>();
-        foreach (var (_, ticket) in _starts)
+        List<StartTicket> snapshot;
+        lock (_startLock)
         {
-            ticket.Reason = StopReason.Shutdown;
+            if (_disposed) return;                  // dispose is idempotent; App and tests may both call it
+            _disposed = true;
+            snapshot = _starts.Values.ToList();
+            foreach (var ticket in snapshot)
+                ticket.RequestStop(StopReason.Shutdown);
+        }
+
+        // Cancel lifetime AFTER setting Shutdown reason on every active ticket so workers never observe None.
+        _lifetime.Cancel();
+
+        var pending = new List<Task>(snapshot.Count);
+        foreach (var ticket in snapshot)
+        {
             CancelQuietly(ticket);
             pending.Add(ticket.Completion.Task);
         }

@@ -11,7 +11,7 @@ public sealed class SqliteException(int code, string message) : Exception($"SQLi
 /// <summary>One SQLite connection guarded by a lock. Every public call is atomic with respect to the others.</summary>
 public sealed class SqliteDatabase : IDisposable
 {
-    public const int CurrentSchemaVersion = 2;
+    public const int CurrentSchemaVersion = 3;
 
     private readonly object _gate = new();
     private IntPtr _db;
@@ -90,8 +90,30 @@ public sealed class SqliteDatabase : IDisposable
                 Execute("ALTER TABLE downloads ADD COLUMN group_title TEXT NULL");
                 Execute("PRAGMA user_version = 2");
             });
+            version = 2;
         }
-        // Future schema versions: add "if (version < 3) { ... }" blocks here.
+
+        if (version < 3)
+        {
+            // v3: persist non-sensitive per-download HTTP/HLS metadata and queue priority for reliable restart/resume.
+            // Sensitive headers (Cookie, Authorization, Proxy-Authorization, X-Api-Key) remain strictly in-memory.
+            Transaction(() =>
+            {
+                Execute("ALTER TABLE downloads ADD COLUMN user_agent TEXT NULL");
+                Execute("ALTER TABLE downloads ADD COLUMN referer TEXT NULL");
+                Execute("ALTER TABLE downloads ADD COLUMN accept_header TEXT NULL");
+                Execute("ALTER TABLE downloads ADD COLUMN accept_language TEXT NULL");
+                Execute("ALTER TABLE downloads ADD COLUMN priority INTEGER NOT NULL DEFAULT 50");
+                Execute("ALTER TABLE downloads ADD COLUMN is_hls INTEGER NOT NULL DEFAULT 0");
+                Execute("ALTER TABLE downloads ADD COLUMN hls_origin TEXT NULL");
+                Execute("ALTER TABLE downloads ADD COLUMN hls_companion_audio TEXT NULL");
+                Execute("ALTER TABLE downloads ADD COLUMN hls_audio_only INTEGER NOT NULL DEFAULT 0");
+                Execute("ALTER TABLE downloads ADD COLUMN hls_audio_ext TEXT NULL");
+                Execute("ALTER TABLE downloads ADD COLUMN hls_audio_bitrate INTEGER NOT NULL DEFAULT 0");
+                Execute("PRAGMA user_version = 3");
+            });
+        }
+        // Future schema versions: add "if (version < 4) { ... }" blocks here.
     }
 
     public int Execute(string sql, params object?[] args)

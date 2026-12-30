@@ -4,7 +4,7 @@
 
 ## Download & Install
 
-Download the latest **`Nahr-Setup-1.3.6.exe`** from [**GitHub Releases**](../../releases/latest) (self-contained Windows x64 installer — no `.NET 10` runtime required).
+Download the latest **`Nahr-Setup-1.3.7.exe`** from [**GitHub Releases**](../../releases/latest) (self-contained Windows x64 installer — no `.NET 10` runtime required).
 
 ## Features
 
@@ -29,10 +29,10 @@ Download the latest **`Nahr-Setup-1.3.6.exe`** from [**GitHub Releases**](../../
 # Build the entire solution (Release)
 dotnet build DownloadManager.sln -c Release
 
-# Run the full verification suite (121 tests)
+# Run the full verification suite (130 tests)
 dotnet run -c Release --no-build --project tests/DownloadManager.Verification
 
-# Build + verify + publish self-contained app (.\publish\Nahr.exe) + build installer (.\dist\Nahr-Setup-1.3.6.exe)
+# Build + verify + publish self-contained app (.\publish\Nahr.exe) + build installer (.\dist\Nahr-Setup-1.3.7.exe)
 .\build-windows.ps1 -BuildInstaller
 ```
 
@@ -49,11 +49,11 @@ Nahr/
 ├─ src/
 │  ├─ DownloadManager.Core/           Domain models, state machine, PathSafety
 │  ├─ DownloadManager.Engine/         Segmented downloader, HLS, YouTube, queue, speed limiter & extension server
-│  ├─ DownloadManager.Data/           SQLite persistence layer (schema v2)
+│  ├─ DownloadManager.Data/           SQLite persistence layer (schema v3)
 │  ├─ DownloadManager.Infrastructure/ Rolling file logger with secret scrubbing
 │  ├─ DownloadManager.Presentation/   MVVM view-models, AR/EN localization, settings
 │  └─ DownloadManager.App/            WPF UI, themes, tray, clipboard & Windows Native Messaging integration
 └─ tests/
    ├─ DownloadManager.TestServer/     Local Kestrel HTTP test server with fault injection
-   └─ DownloadManager.Verification/   121 unit, integration, SQLite, MVVM, XAML, HLS, YouTube & extension tests
+   └─ DownloadManager.Verification/   130 unit, integration, SQLite, MVVM, XAML, HLS, YouTube & extension tests
 ```

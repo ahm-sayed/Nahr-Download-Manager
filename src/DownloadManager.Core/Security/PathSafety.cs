@@ -40,7 +40,18 @@ public static class PathSafety
         {
             var ext = Path.GetExtension(cleaned);
             if (ext.Length > 20) ext = ext[..20];
-            cleaned = cleaned[..(MaxFileNameLength - ext.Length)] + ext;
+            var maxStem = Math.Max(1, MaxFileNameLength - ext.Length);
+            var stemPart = cleaned[..Math.Min(cleaned.Length, maxStem)].TrimEnd('.', ' ');
+            if (stemPart.Length == 0) stemPart = fallback;
+            cleaned = (stemPart + ext).TrimEnd('.', ' ');
+            if (cleaned.Length == 0) return fallback;
+            var dotAfter = cleaned.IndexOf('.');
+            var stemAfter = (dotAfter < 0 ? cleaned : cleaned[..dotAfter]).TrimEnd();
+            if (ReservedNames.Contains(stemAfter))
+            {
+                var prefixed = "_" + cleaned;
+                cleaned = prefixed.Length <= MaxFileNameLength ? prefixed : "_" + cleaned[..(MaxFileNameLength - 1)].TrimEnd('.', ' ');
+            }
         }
 
         return cleaned;

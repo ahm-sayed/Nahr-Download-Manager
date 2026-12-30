@@ -129,6 +129,9 @@ internal static class Strings
         ["ext_download_received"] = "Download received from browser",
         ["set_browser_ext"] = "Browser extension integration",
         ["set_ext_port"] = "Extension server port",
+        ["tray_active_fmt"] = "{0} — {1} active",
+        ["tracker_mini_tip"] = "Mini Icon",
+        ["audio_ffmpeg_required"] = "ffmpeg is required to convert audio to {0}. Install ffmpeg or select original format.",
     };
 
     public static readonly IReadOnlyDictionary<string, string> Ar = new Dictionary<string, string>
@@ -258,5 +261,8 @@ internal static class Strings
         ["ext_download_received"] = "تم استلام تحميل من المتصفح",
         ["set_browser_ext"] = "تكامل إضافة المتصفح",
         ["set_ext_port"] = "منفذ خادم الإضافة",
+        ["tray_active_fmt"] = "{0} — {1} نشط",
+        ["tracker_mini_tip"] = "أيقونة مصغّرة",
+        ["audio_ffmpeg_required"] = "تحتاج أداة ffmpeg لتحويل الصوت إلى {0}. ثبّت ffmpeg أو اختر الصيغة الأصلية.",
     };
 }

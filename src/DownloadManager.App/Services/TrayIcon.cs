@@ -44,7 +44,6 @@ public sealed class TrayIcon : IDisposable, INotificationService
     private const int MaxInfoLength = 255;
     private const uint BalloonTimeoutMilliseconds = 5000;
     private const uint IconId = 1;
-    private const int HwndMessage = -3;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct NOTIFYICONDATA
@@ -80,9 +79,14 @@ public sealed class TrayIcon : IDisposable, INotificationService
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint RegisterWindowMessage(string lpString);
 
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
     private readonly int _taskbarCreatedMessage;
     private NOTIFYICONDATA _data;
     private HwndSource? _source;
+    private ContextMenu? _contextMenu;
     private IntPtr _iconHandle;
     private bool _ownsIconHandle;
     private bool _iconAdded;
@@ -133,9 +137,11 @@ public sealed class TrayIcon : IDisposable, INotificationService
     {
         _iconHandle = CreateIconHandle(out _ownsIconHandle);
 
+        // Use a hidden top-level window (NOT HWND_MESSAGE) so we receive TaskbarCreated broadcasts
+        // whenever explorer.exe restarts and can immediately restore the notification icon.
         _source = new HwndSource(new HwndSourceParameters("NahrTrayIcon")
         {
-            ParentWindow = new IntPtr(HwndMessage),
+            ParentWindow = IntPtr.Zero,
             WindowStyle = 0,
             Width = 0,
             Height = 0,
@@ -185,16 +191,19 @@ public sealed class TrayIcon : IDisposable, INotificationService
 
     private void ApplyTooltip()
     {
-        _currentTooltip = _activeCount > 0
-            ? Truncate($"{_baseTooltip} — {_activeCount} active", MaxTipLength)
-            : _baseTooltip;
-
         var source = _source;
         if (_disposed || source is null) return;
 
         source.Dispatcher.BeginInvoke(() =>
         {
             if (_disposed || !_iconAdded) return;
+
+            var loc = Application.Current?.Resources["Loc"] as Localizer;
+            _currentTooltip = _activeCount > 0
+                ? Truncate(loc is not null
+                    ? loc.Format("tray_active_fmt", _baseTooltip, _activeCount)
+                    : $"{_baseTooltip} — {_activeCount} active", MaxTipLength)
+                : _baseTooltip;
 
             _data.szTip = _currentTooltip;
             _data.uFlags = NIF_TIP;
@@ -249,14 +258,24 @@ public sealed class TrayIcon : IDisposable, INotificationService
 
     private void ShowContextMenu()
     {
-        if (_disposed) return;
+        if (_disposed || _source is null) return;
+
+        if (_contextMenu is not null)
+        {
+            _contextMenu.IsOpen = false;
+            _contextMenu = null;
+        }
 
         var loc = Application.Current?.Resources["Loc"] as Localizer;
         var isArabic = loc?.Language == Localizer.Arabic;
         string Label(string en, string ar) => isArabic ? ar : en;
         string name = loc?.Lookup("app_name") ?? "Nahr";
 
-        var menu = new ContextMenu { Placement = PlacementMode.MousePoint };
+        var menu = new ContextMenu
+        {
+            Placement = PlacementMode.MousePoint,
+            FlowDirection = isArabic ? FlowDirection.RightToLeft : FlowDirection.LeftToRight,
+        };
 
         menu.Items.Add(CreateItem(isArabic ? $"فتح {name}" : $"Open {name}", () => OpenRequested?.Invoke(this, EventArgs.Empty)));
         menu.Items.Add(CreateItem(Label("Pause all", "إيقاف الكل مؤقتًا"), () => PauseAllRequested?.Invoke(this, EventArgs.Empty)));
@@ -264,6 +283,9 @@ public sealed class TrayIcon : IDisposable, INotificationService
         menu.Items.Add(new Separator());
         menu.Items.Add(CreateItem(Label("Exit", "خروج"), () => ExitRequested?.Invoke(this, EventArgs.Empty)));
 
+        _contextMenu = menu;
+        // Microsoft KB135788: foreground the owner window so clicking outside dismisses the tray popup cleanly.
+        SetForegroundWindow(_source.Handle);
         menu.IsOpen = true;
     }
 
@@ -325,8 +347,7 @@ public sealed class TrayIcon : IDisposable, INotificationService
         }
         finally
         {
-            // If we didn't successfully copy, dispose the icon to avoid a leak.
-            // Note: if copy succeeded we already disposed above, but Dispose is safe to call twice.
+            icon.Dispose();
         }
 
         // Copying failed; keep the icon alive for the lifetime of the process and do not own its handle.
@@ -362,6 +383,12 @@ public sealed class TrayIcon : IDisposable, INotificationService
 
     private void Cleanup(HwndSource source)
     {
+        if (_contextMenu is not null)
+        {
+            _contextMenu.IsOpen = false;
+            _contextMenu = null;
+        }
+
         if (_iconAdded)
         {
             Shell_NotifyIcon(NIM_DELETE, ref _data);

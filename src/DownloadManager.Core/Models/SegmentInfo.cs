@@ -6,6 +6,7 @@ namespace DownloadManager.Core.Models;
 public sealed class SegmentInfo
 {
     private long _downloaded;
+    private long _actualBytes = -1;
 
     public int Index { get; set; }
     public long Start { get; set; }
@@ -27,8 +28,18 @@ public sealed class SegmentInfo
     /// <summary>
     /// Real bytes received by this connection when <see cref="Downloaded"/> is measured in another unit
     /// (e.g. HLS workers count finished media segments). Not persisted; null for ordinary byte ranges.
+    /// Uses a volatile 64-bit backing field to prevent torn reads across worker and UI ticker threads.
     /// </summary>
-    [JsonIgnore] public long? ActualBytes { get; set; }
+    [JsonIgnore]
+    public long? ActualBytes
+    {
+        get
+        {
+            var v = Volatile.Read(ref _actualBytes);
+            return v < 0 ? null : v;
+        }
+        set => Volatile.Write(ref _actualBytes, value is >= 0 ? value.Value : -1);
+    }
 
     public SegmentInfo Clone() => new() { Index = Index, Start = Start, End = End, Downloaded = Downloaded, ActualBytes = ActualBytes };
 }

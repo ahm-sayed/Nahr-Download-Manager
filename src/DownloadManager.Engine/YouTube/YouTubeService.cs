@@ -17,16 +17,22 @@ namespace DownloadManager.Engine.YouTube;
 /// </summary>
 public sealed class YouTubeService
 {
-    private static readonly Regex YoutubeUrlRegex = new(
-        @"(?:https?://)?(?:www\.|m\.|music\.)?(?:youtube\.com/(?:watch\?.*v=|shorts/|embed/|v/|playlist\?.*list=)|youtu\.be/)[\w\-]+",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly HashSet<string> YouTubeHosts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be", "www.youtu.be"
+    };
 
-    private static readonly Regex PlaylistUrlRegex = new(
-        @"(?:https?://)?(?:www\.|m\.)?youtube\.com/(?:playlist\?|watch\?.+&)list=[\w\-]+",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly HttpClient AudioHttp = new(new SocketsHttpHandler
+    {
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        ConnectTimeout = TimeSpan.FromSeconds(15),
+    }) { Timeout = Timeout.InfiniteTimeSpan };
 
-    private static readonly HttpClient AudioHttp = new() { Timeout = TimeSpan.FromMinutes(10) };
-    private static readonly HttpClient ApiHttp = new() { Timeout = TimeSpan.FromSeconds(25) };
+    private static readonly HttpClient ApiHttp = new(new SocketsHttpHandler
+    {
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        ConnectTimeout = TimeSpan.FromSeconds(15),
+    }) { Timeout = TimeSpan.FromSeconds(25) };
 
     private static readonly (string Name, string Version, string UserAgent)[] InnerTubePlayerClients =
     [
@@ -65,17 +71,91 @@ public sealed class YouTubeService
     /// <summary>Resolved path to ffmpeg (null if not found).</summary>
     public string? FfmpegPath => _ffmpegPath;
 
+    private static bool TryParseHttpUrl(string? url, out Uri? uri)
+    {
+        uri = null;
+        if (string.IsNullOrWhiteSpace(url)) return false;
+        var trimmed = url.Trim();
+        if (trimmed.StartsWith('-')) return false;
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var parsed)) return false;
+        if (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps) return false;
+        uri = parsed;
+        return true;
+    }
+
+    private static bool TryParseYouTubeUri(string? url, out Uri? uri)
+    {
+        uri = null;
+        if (string.IsNullOrWhiteSpace(url)) return false;
+        var trimmed = url.Trim();
+        if (trimmed.StartsWith('-')) return false;
+        if (!trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+            !trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = "https://" + trimmed;
+        }
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var parsed)) return false;
+        if (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps) return false;
+        if (!YouTubeHosts.Contains(parsed.Host)) return false;
+        uri = parsed;
+        return true;
+    }
+
+    private static string? GetQueryParam(Uri uri, string name)
+    {
+        var q = uri.Query;
+        if (string.IsNullOrEmpty(q) || q.Length < 2) return null;
+        foreach (var pair in q[1..].Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var eq = pair.IndexOf('=');
+            var key = eq < 0 ? pair : pair[..eq];
+            if (!string.Equals(key, name, StringComparison.OrdinalIgnoreCase)) continue;
+            var val = eq < 0 ? "" : pair[(eq + 1)..];
+            return Uri.UnescapeDataString(val);
+        }
+        return null;
+    }
+
     /// <summary>Returns true when the URL looks like a YouTube video or playlist URL.</summary>
-    public static bool IsYouTubeUrl(string? url) =>
-        !string.IsNullOrWhiteSpace(url) && YoutubeUrlRegex.IsMatch(url);
+    public static bool IsYouTubeUrl(string? url)
+    {
+        if (!TryParseYouTubeUri(url, out var uri) || uri is null) return false;
+        if (uri.Host.EndsWith("youtu.be", StringComparison.OrdinalIgnoreCase))
+            return ExtractVideoId(url!) is not null;
+
+        var path = uri.AbsolutePath.TrimEnd('/');
+        if (path.Equals("/watch", StringComparison.OrdinalIgnoreCase))
+            return !string.IsNullOrWhiteSpace(GetQueryParam(uri, "v"));
+        if (path.Equals("/playlist", StringComparison.OrdinalIgnoreCase))
+            return !string.IsNullOrWhiteSpace(GetQueryParam(uri, "list"));
+        if (path.StartsWith("/shorts/", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/embed/", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/live/", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith("/v/", StringComparison.OrdinalIgnoreCase))
+            return ExtractVideoId(url!) is not null;
+        return false;
+    }
 
     /// <summary>Returns true when the URL contains a playlist identifier.</summary>
-    public static bool IsPlaylistUrl(string? url) =>
-        !string.IsNullOrWhiteSpace(url) && PlaylistUrlRegex.IsMatch(url);
+    public static bool IsPlaylistUrl(string? url)
+    {
+        if (!TryParseYouTubeUri(url, out var uri) || uri is null) return false;
+        var list = GetQueryParam(uri, "list");
+        if (string.IsNullOrWhiteSpace(list) || !Regex.IsMatch(list, @"^[\w\-]+$")) return false;
+        if (uri.Host.EndsWith("youtu.be", StringComparison.OrdinalIgnoreCase)) return true;
+        var path = uri.AbsolutePath.TrimEnd('/');
+        return path.Equals("/playlist", StringComparison.OrdinalIgnoreCase) ||
+               path.Equals("/watch", StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>Extracts the playlist ID from a URL, or null.</summary>
     public static string? ExtractPlaylistId(string url)
     {
+        if (TryParseYouTubeUri(url, out var uri) && uri is not null)
+        {
+            var list = GetQueryParam(uri, "list");
+            return !string.IsNullOrWhiteSpace(list) && Regex.IsMatch(list, @"^[\w\-]+$") ? list : null;
+        }
         var match = Regex.Match(url, @"[?&]list=([\w\-]+)", RegexOptions.IgnoreCase);
         return match.Success ? match.Groups[1].Value : null;
     }
@@ -83,7 +163,28 @@ public sealed class YouTubeService
     /// <summary>Extracts the video ID from a URL, or null.</summary>
     public static string? ExtractVideoId(string url)
     {
-        var match = Regex.Match(url, @"(?:v=|youtu\.be/|shorts/|embed/|v/)([\w\-]{11})", RegexOptions.IgnoreCase);
+        if (TryParseYouTubeUri(url, out var uri) && uri is not null)
+        {
+            if (uri.Host.EndsWith("youtu.be", StringComparison.OrdinalIgnoreCase))
+            {
+                var seg = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+                return seg is { Length: 11 } && Regex.IsMatch(seg, @"^[\w\-]{11}$") ? seg : null;
+            }
+            var vParam = GetQueryParam(uri, "v");
+            if (vParam is { Length: 11 } && Regex.IsMatch(vParam, @"^[\w\-]{11}$"))
+                return vParam;
+
+            var parts = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2 &&
+                parts[0] is "shorts" or "embed" or "live" or "v" or "SHORTS" or "EMBED" or "LIVE" or "V" &&
+                parts[1].Length == 11 && Regex.IsMatch(parts[1], @"^[\w\-]{11}$"))
+            {
+                return parts[1];
+            }
+            return null;
+        }
+
+        var match = Regex.Match(url, @"(?:[?&]v=|youtu\.be/|/(?:shorts|embed|live|v)/)([\w\-]{11})(?=[&#/?]|$)", RegexOptions.IgnoreCase);
         return match.Success ? match.Groups[1].Value : null;
     }
 
@@ -92,6 +193,9 @@ public sealed class YouTubeService
     /// <summary>Gets metadata, clean quality options, and direct CDN URLs (native InnerTube first for YouTube, yt-dlp fallback).</summary>
     public async Task<YouTubeVideoInfo> GetVideoInfoAsync(string url, CancellationToken ct = default)
     {
+        if (!TryParseHttpUrl(url, out _))
+            throw new YouTubeException("Only valid http:// or https:// URLs are supported.");
+
         Exception? nativeError = null;
         if (IsYouTubeUrl(url) && ExtractVideoId(url) is { } videoId)
         {
@@ -100,7 +204,7 @@ public sealed class YouTubeService
                 var nativeInfo = await GetVideoInfoNativeAsync(videoId, url, ct).ConfigureAwait(false);
                 if (nativeInfo.Formats.Count > 0) return nativeInfo;
             }
-            catch (OperationCanceledException) { throw; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 nativeError = ex;
@@ -110,7 +214,7 @@ public sealed class YouTubeService
 
         if (CanRunYtDlp)
         {
-            var json = await RunProcessAsync(_ytDlpPath!, ["-J", "--no-playlist", "--no-warnings", "--no-download", url], ct).ConfigureAwait(false);
+            var json = await RunProcessAsync(_ytDlpPath!, ["-J", "--no-playlist", "--no-warnings", "--no-download", "--", url], ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
             return ParseVideoInfo(doc.RootElement, url);
         }
@@ -134,9 +238,15 @@ public sealed class YouTubeService
 
     public async Task<string> GetDirectUrlAsync(string videoUrl, string formatId, CancellationToken ct = default)
     {
+        if (!TryParseHttpUrl(videoUrl, out _))
+            throw new YouTubeException("Only valid http:// or https:// URLs are supported.");
+        if (string.IsNullOrWhiteSpace(formatId) || formatId.TrimStart().StartsWith('-'))
+            throw new YouTubeException("Invalid format identifier.");
         EnsureAvailable();
-        var output = await RunProcessAsync(_ytDlpPath!, ["--no-playlist", "--no-warnings", "-f", formatId, "-g", videoUrl], ct).ConfigureAwait(false);
+        var output = await RunProcessAsync(_ytDlpPath!, ["--no-playlist", "--no-warnings", "-f", formatId, "-g", "--", videoUrl], ct).ConfigureAwait(false);
         var lines = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (lines.Length == 0)
+            throw new YouTubeException("yt-dlp returned no direct stream URL for the requested format.");
         return lines[0];
     }
 
@@ -155,12 +265,12 @@ public sealed class YouTubeService
                 ?? options.Last();
         }
 
-        var videoOptions = options.Where(f => f.HasVideo).OrderByDescending(f => f.Height ?? 0).ToList();
+        var videoOptions = options.Where(f => f.HasVideo).OrderByDescending(f => f.ResolutionP ?? 0).ToList();
         if (videoOptions.Count == 0) return options[0];
 
         if (int.TryParse(presetKey, out var targetHeight) && targetHeight > 0)
         {
-            return videoOptions.FirstOrDefault(f => (f.Height ?? 0) <= targetHeight) ?? videoOptions[^1];
+            return videoOptions.FirstOrDefault(f => (f.ResolutionP ?? 0) <= targetHeight) ?? videoOptions[^1];
         }
 
         // "best" or null -> highest available resolution
@@ -168,39 +278,49 @@ public sealed class YouTubeService
     }
 
     /// <summary>
-    /// Extracts/transcodes audio from <paramref name="inputPartPath"/> into MP3 or M4A at the requested bitrate (in kbps, 0 = stream copy/default).
-    /// Replaces <paramref name="inputPartPath"/> atomically so FinalizeAsync moves it to the final .mp3 / .m4a file.
+    /// Extracts/transcodes audio from <paramref name="inputPartPath"/> into MP3/M4A/FLAC/WAV/OGG/OPUS/AAC at the requested bitrate.
+    /// Replaces <paramref name="inputPartPath"/> atomically so FinalizeAsync moves it to the final audio file.
     /// </summary>
     public async Task ConvertToAudioAsync(string inputPartPath, string targetExt, int bitrateKbps, CancellationToken ct = default)
     {
-        if (_ffmpegPath is null) return;
+        if (_ffmpegPath is null)
+            throw new YouTubeException("ffmpeg is required to convert or extract audio.");
 
         var cleanExt = targetExt.TrimStart('.').ToLowerInvariant();
-        if (cleanExt is not ("mp3" or "m4a" or "aac" or "opus" or "ogg" or "wav")) cleanExt = "mp3";
+        if (cleanExt is not ("mp3" or "m4a" or "aac" or "opus" or "ogg" or "wav" or "flac"))
+            throw new YouTubeException($"Unsupported target audio format '.{cleanExt}'.");
 
         var outTemp = $"{inputPartPath}.conv.{cleanExt}";
         try
         {
             var args = new List<string> { "-y", "-loglevel", "error", "-i", inputPartPath, "-vn" };
-            if (cleanExt == "mp3")
+            var br = bitrateKbps > 0 ? bitrateKbps : 192;
+            switch (cleanExt)
             {
-                var br = bitrateKbps is > 0 ? bitrateKbps : 192;
-                args.AddRange(["-c:a", "libmp3lame", "-b:a", $"{br}k"]);
-            }
-            else if (cleanExt == "m4a")
-            {
-                if (bitrateKbps <= 0)
-                {
-                    args.AddRange(["-c:a", "copy", "-movflags", "+faststart"]);
-                }
-                else
-                {
-                    args.AddRange(["-c:a", "aac", "-b:a", $"{bitrateKbps}k", "-movflags", "+faststart"]);
-                }
-            }
-            else
-            {
-                args.AddRange(["-c:a", "copy"]);
+                case "mp3":
+                    args.AddRange(["-c:a", "libmp3lame", "-b:a", $"{br}k"]);
+                    break;
+                case "m4a":
+                    if (bitrateKbps <= 0)
+                        args.AddRange(["-c:a", "copy", "-movflags", "+faststart"]);
+                    else
+                        args.AddRange(["-c:a", "aac", "-b:a", $"{br}k", "-movflags", "+faststart"]);
+                    break;
+                case "aac":
+                    args.AddRange(["-c:a", "aac", "-b:a", $"{br}k"]);
+                    break;
+                case "opus":
+                    args.AddRange(["-c:a", "libopus", "-b:a", $"{br}k"]);
+                    break;
+                case "ogg":
+                    args.AddRange(["-c:a", "libvorbis", "-b:a", $"{br}k"]);
+                    break;
+                case "wav":
+                    args.AddRange(["-c:a", "pcm_s16le"]);
+                    break;
+                case "flac":
+                    args.AddRange(["-c:a", "flac"]);
+                    break;
             }
             args.Add(outTemp);
 
@@ -208,7 +328,7 @@ public sealed class YouTubeService
             {
                 await RunProcessAsync(_ffmpegPath, args.ToArray(), ct).ConfigureAwait(false);
             }
-            catch when (cleanExt == "m4a" && bitrateKbps <= 0)
+            catch (YouTubeException) when (cleanExt == "m4a" && bitrateKbps <= 0 && !ct.IsCancellationRequested)
             {
                 // If input audio codec wasn't AAC (e.g. Opus), transcode cleanly to 192k AAC for .m4a container
                 await RunProcessAsync(_ffmpegPath,
@@ -216,10 +336,10 @@ public sealed class YouTubeService
                     ct).ConfigureAwait(false);
             }
 
-            if (File.Exists(outTemp) && new FileInfo(outTemp).Length > 0)
-            {
-                File.Move(outTemp, inputPartPath, overwrite: true);
-            }
+            if (!File.Exists(outTemp) || new FileInfo(outTemp).Length == 0)
+                throw new YouTubeException($"ffmpeg produced no output when converting to .{cleanExt}.");
+
+            File.Move(outTemp, inputPartPath, overwrite: true);
         }
         finally
         {
@@ -228,42 +348,57 @@ public sealed class YouTubeService
     }
 
     /// <summary>
-    /// Downloads the companion audio stream and losslessly muxes it into <paramref name="videoPartPath"/> via ffmpeg (-c copy).
+    /// Downloads the companion audio stream and losslessly muxes it into <paramref name="videoPartPath"/> via ffmpeg.
     /// </summary>
     public async Task MergeAudioIntoPartAsync(string videoPartPath, string audioUrl, string? userAgent, CancellationToken ct = default)
     {
-        if (_ffmpegPath is null) return;
+        if (_ffmpegPath is null)
+            throw new YouTubeException("ffmpeg is required to merge video and audio streams.");
 
-        var audioTemp = videoPartPath + ".audio.m4a";
+        var audioTemp = videoPartPath + ".audio.tmp";
         var mergedTemp = videoPartPath + ".merged.mp4";
         try
         {
-            using (var req = new HttpRequestMessage(HttpMethod.Get, audioUrl))
+            await DownloadAudioWithRetryAsync(audioUrl, audioTemp, userAgent, ct).ConfigureAwait(false);
+
+            // Try lossless stream-copy mux first (preserves native AAC/M4A quality with zero CPU re-encoding).
+            try
             {
-                if (!string.IsNullOrWhiteSpace(userAgent))
-                    req.Headers.UserAgent.ParseAdd(userAgent);
-                using var resp = await AudioHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-                resp.EnsureSuccessStatusCode();
-                await using var net = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                await using var file = new FileStream(audioTemp, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
-                await net.CopyToAsync(file, ct).ConfigureAwait(false);
+                await RunProcessAsync(_ffmpegPath,
+                [
+                    "-y", "-loglevel", "error",
+                    "-i", videoPartPath,
+                    "-i", audioTemp,
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-c:v", "copy",
+                    "-c:a", "copy",
+                    "-movflags", "+faststart",
+                    mergedTemp
+                ], ct).ConfigureAwait(false);
+            }
+            catch (YouTubeException) when (!ct.IsCancellationRequested)
+            {
+                // Audio codec wasn't MP4-compatible (e.g. WebM/Opus): re-encode audio cleanly to 192k AAC.
+                await RunProcessAsync(_ffmpegPath,
+                [
+                    "-y", "-loglevel", "error",
+                    "-i", videoPartPath,
+                    "-i", audioTemp,
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-c:v", "copy",
+                    "-c:a", "aac",
+                    "-b:a", "192k",
+                    "-movflags", "+faststart",
+                    mergedTemp
+                ], ct).ConfigureAwait(false);
             }
 
-            await RunProcessAsync(_ffmpegPath,
-            [
-                "-y", "-loglevel", "error",
-                "-i", videoPartPath,
-                "-i", audioTemp,
-                "-c:v", "copy",
-                "-c:a", "aac",
-                "-movflags", "+faststart",
-                mergedTemp
-            ], ct).ConfigureAwait(false);
+            if (!File.Exists(mergedTemp) || new FileInfo(mergedTemp).Length == 0)
+                throw new YouTubeException("ffmpeg produced an empty file while merging video and audio.");
 
-            if (File.Exists(mergedTemp) && new FileInfo(mergedTemp).Length > 0)
-            {
-                File.Move(mergedTemp, videoPartPath, overwrite: true);
-            }
+            File.Move(mergedTemp, videoPartPath, overwrite: true);
         }
         finally
         {
@@ -272,11 +407,82 @@ public sealed class YouTubeService
         }
     }
 
+    private static async Task DownloadAudioWithRetryAsync(string audioUrl, string destPath, string? userAgent, CancellationToken ct)
+    {
+        Exception? last = null;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, audioUrl);
+                if (!string.IsNullOrWhiteSpace(userAgent))
+                    req.Headers.TryAddWithoutValidation("User-Agent", userAgent);
+
+                using var hdrCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                hdrCts.CancelAfter(TimeSpan.FromSeconds(30));
+                HttpResponseMessage resp;
+                try
+                {
+                    resp = await AudioHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, hdrCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    throw new TimeoutException("Timed out waiting for companion audio response headers.");
+                }
+
+                using (resp)
+                {
+                    resp.EnsureSuccessStatusCode();
+                    var expectedLength = resp.Content.Headers.ContentLength;
+                    long totalRead = 0;
+                    await using var net = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                    await using var file = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
+                    var buffer = new byte[65536];
+                    while (true)
+                    {
+                        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        readCts.CancelAfter(TimeSpan.FromSeconds(30));
+                        int n;
+                        try
+                        {
+                            n = await net.ReadAsync(buffer.AsMemory(0, buffer.Length), readCts.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                        {
+                            throw new TimeoutException("Timed out reading companion audio stream.");
+                        }
+                        if (n == 0) break;
+                        await file.WriteAsync(buffer.AsMemory(0, n), ct).ConfigureAwait(false);
+                        totalRead += n;
+                    }
+                    if (expectedLength is > 0 && totalRead != expectedLength.Value)
+                        throw new IOException($"Companion audio stream truncated ({totalRead} of {expectedLength.Value} bytes).");
+                }
+                return;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                last = ex;
+                if (attempt < 2)
+                    await Task.Delay(500 * (attempt + 1), ct).ConfigureAwait(false);
+            }
+        }
+        throw new YouTubeException($"Failed to download companion audio stream: {last?.Message}");
+    }
+
     // ------------------------------------------------------------------ playlist info
 
     /// <summary>Gets metadata for all videos in a playlist (native YouTube InnerTube browse first, yt-dlp fallback).</summary>
     public async Task<YouTubePlaylistInfo> GetPlaylistInfoAsync(string url, CancellationToken ct = default)
     {
+        if (!TryParseHttpUrl(url, out _))
+            throw new YouTubeException("Only valid http:// or https:// URLs are supported.");
+
         Exception? nativeError = null;
         if (IsYouTubeUrl(url) && ExtractPlaylistId(url) is { } plId)
         {
@@ -285,7 +491,7 @@ public sealed class YouTubeService
                 var nativePlaylist = await GetPlaylistInfoNativeAsync(plId, ct).ConfigureAwait(false);
                 if (nativePlaylist.Entries.Count > 0) return nativePlaylist;
             }
-            catch (OperationCanceledException) { throw; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 nativeError = ex;
@@ -299,7 +505,7 @@ public sealed class YouTubeService
             throw new YouTubeException("No videos were found in this YouTube playlist (it may be private, empty, or unavailable).");
         }
 
-        var json = await RunProcessAsync(_ytDlpPath!, ["--flat-playlist", "-J", "--no-warnings", "--no-download", url], ct).ConfigureAwait(false);
+        var json = await RunProcessAsync(_ytDlpPath!, ["--flat-playlist", "-J", "--no-warnings", "--no-download", "--", url], ct).ConfigureAwait(false);
 
         var lines = json.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var entries = new List<YouTubePlaylistEntry>();
@@ -474,11 +680,11 @@ public sealed class YouTubeService
         var seen = new HashSet<string>(StringComparer.Ordinal);
         string? continuationToken = null;
 
-        void Walk(JsonElement el)
+        void Walk(JsonElement el, bool inPlaylistContent)
         {
             if (el.ValueKind == JsonValueKind.Array)
             {
-                foreach (var item in el.EnumerateArray()) Walk(item);
+                foreach (var item in el.EnumerateArray()) Walk(item, inPlaylistContent);
                 return;
             }
             if (el.ValueKind != JsonValueKind.Object) return;
@@ -506,8 +712,11 @@ public sealed class YouTubeService
                 if (prop.Name == "lockupViewModel" && prop.Value.ValueKind == JsonValueKind.Object)
                 {
                     var lm = prop.Value;
+                    var contentType = GetString(lm, "contentType");
+                    var isVideoType = string.IsNullOrWhiteSpace(contentType) ||
+                        contentType.Contains("VIDEO", StringComparison.OrdinalIgnoreCase);
                     var vid = GetString(lm, "contentId");
-                    if (!string.IsNullOrWhiteSpace(vid) && vid!.Length == 11 && seen.Add(vid))
+                    if (isVideoType && !string.IsNullOrWhiteSpace(vid) && vid!.Length == 11 && seen.Add(vid))
                     {
                         string? vTitle = null;
                         if (lm.TryGetProperty("metadata", out var lmMeta)
@@ -522,28 +731,63 @@ public sealed class YouTubeService
                     continue;
                 }
 
-                if (prop.Name == "pageHeaderViewModel" && title is null && prop.Value.ValueKind == JsonValueKind.Object)
+                if (prop.Name == "playlistHeaderRenderer" && prop.Value.ValueKind == JsonValueKind.Object)
                 {
-                    if (prop.Value.TryGetProperty("title", out var phTitle)
+                    title ??= ReadTextFromRunsOrSimple(prop.Value, "title");
+                    uploader ??= ReadTextFromRunsOrSimple(prop.Value, "ownerText");
+                }
+
+                if (prop.Name == "pageHeaderViewModel" && prop.Value.ValueKind == JsonValueKind.Object)
+                {
+                    if (title is null && prop.Value.TryGetProperty("title", out var phTitle)
                         && phTitle.TryGetProperty("dynamicTextViewModel", out var dtvm)
                         && dtvm.TryGetProperty("text", out var txt))
                     {
                         title = GetString(txt, "content");
                     }
+                    if (uploader is null && prop.Value.TryGetProperty("metadata", out var phMeta)
+                        && phMeta.TryGetProperty("contentMetadataViewModel", out var cmvm)
+                        && cmvm.TryGetProperty("metadataRows", out var mRows)
+                        && mRows.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var row in mRows.EnumerateArray())
+                        {
+                            if (row.TryGetProperty("metadataParts", out var parts) && parts.ValueKind == JsonValueKind.Array)
+                            {
+                                foreach (var part in parts.EnumerateArray())
+                                {
+                                    if (part.TryGetProperty("text", out var ptxt) && GetString(ptxt, "content") is { } u && !string.IsNullOrWhiteSpace(u))
+                                    {
+                                        uploader = u;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (uploader is not null) break;
+                        }
+                    }
                 }
 
-                if (prop.Name == "continuationCommand" && continuationToken is null && prop.Value.ValueKind == JsonValueKind.Object)
+                // Only pick continuation tokens inside playlist content containers (avoid unrelated sidebar/header chips).
+                if (prop.Name == "continuationCommand" && inPlaylistContent && continuationToken is null && prop.Value.ValueKind == JsonValueKind.Object)
                 {
                     var tok = GetString(prop.Value, "token");
                     if (!string.IsNullOrWhiteSpace(tok)) continuationToken = tok;
                 }
 
                 if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
-                    Walk(prop.Value);
+                {
+                    var nextInPlaylist = inPlaylistContent ||
+                        prop.Name is "playlistVideoListRenderer" or "appendContinuationItemsAction" or "continuationItems" or "itemSectionRenderer";
+                    Walk(prop.Value, nextInPlaylist);
+                }
             }
         }
 
-        Walk(root);
+        Walk(root, inPlaylistContent: false);
+        // Fallback if minimal test/custom JSON places continuationCommand at root without wrapper container.
+        if (continuationToken is null && root.TryGetProperty("continuationCommand", out var rootCont) && rootCont.ValueKind == JsonValueKind.Object)
+            continuationToken = GetString(rootCont, "token");
         return (title, uploader, entries, continuationToken);
     }
 
@@ -553,39 +797,52 @@ public sealed class YouTubeService
 
         foreach (var client in InnerTubePlayerClients)
         {
-            var payload = new
+            ct.ThrowIfCancellationRequested();
+            try
             {
-                videoId,
-                contentCheckOk = true,
-                racyCheckOk = true,
-                context = new
+                var payload = new
                 {
-                    client = new
+                    videoId,
+                    contentCheckOk = true,
+                    racyCheckOk = true,
+                    context = new
                     {
-                        clientName = client.Name,
-                        clientVersion = client.Version,
-                        hl = "en",
-                        gl = "US",
+                        client = new
+                        {
+                            clientName = client.Name,
+                            clientVersion = client.Version,
+                            hl = "en",
+                            gl = "US",
+                        }
                     }
-                }
-            };
+                };
 
-            using var req = new HttpRequestMessage(HttpMethod.Post, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                using var req = new HttpRequestMessage(HttpMethod.Post, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+                };
+                req.Headers.TryAddWithoutValidation("User-Agent", client.UserAgent);
+                req.Headers.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
+
+                using var resp = await ApiHttp.SendAsync(req, ct).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode) continue;
+
+                var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                var parsed = ParseNativePlayerJson(body, originalUrl, client.UserAgent, HasFfmpeg, out var reason);
+                if (parsed is not null && parsed.Formats.Count > 0)
+                    return parsed;
+
+                if (!string.IsNullOrWhiteSpace(reason)) lastReason = reason;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
-            };
-            req.Headers.TryAddWithoutValidation("User-Agent", client.UserAgent);
-            req.Headers.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
-
-            using var resp = await ApiHttp.SendAsync(req, ct).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode) continue;
-
-            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            var parsed = ParseNativePlayerJson(body, originalUrl, client.UserAgent, HasFfmpeg, out var reason);
-            if (parsed is not null && parsed.Formats.Count > 0)
-                return parsed;
-
-            if (!string.IsNullOrWhiteSpace(reason)) lastReason = reason;
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastReason ??= ex.Message;
+                _log.LogWarning("InnerTube client {Client} failed for {Id}: {Error}", client.Name, videoId, ex.Message);
+            }
         }
 
         throw new YouTubeException(lastReason ?? "Could not extract playable formats for this YouTube video.");
@@ -649,18 +906,31 @@ public sealed class YouTubeService
                     var (ext, vcodec, acodec, hasVideo, hasAudio) = ParseMimeType(mime);
                     if (!hasVideo && !hasAudio) continue;
 
+                    // Skip DRC duplicate audio tracks and detect default vs dubbed audio tracks.
+                    if (f.TryGetProperty("isDrc", out var drcEl) && drcEl.ValueKind == JsonValueKind.True)
+                        continue;
+
+                    var isDefaultAudio = true;
+                    if (f.TryGetProperty("audioTrack", out var atEl) && atEl.ValueKind == JsonValueKind.Object)
+                    {
+                        if (atEl.TryGetProperty("audioIsDefault", out var defEl) && defEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                            isDefaultAudio = defEl.GetBoolean();
+                        else if (GetString(atEl, "id") is { } atId && atId.Contains(".10", StringComparison.Ordinal))
+                            isDefaultAudio = false; // descriptive audio track
+                    }
+
                     long? filesize = null;
                     if (GetString(f, "contentLength") is { } clStr && long.TryParse(clStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var clVal) && clVal > 0)
                         filesize = clVal;
 
-                    int? height = f.TryGetProperty("height", out var hEl) && hEl.ValueKind == JsonValueKind.Number ? hEl.GetInt32() : null;
-                    int? width = f.TryGetProperty("width", out var wEl) && wEl.ValueKind == JsonValueKind.Number ? wEl.GetInt32() : null;
+                    int? height = TryGetInt32(f, "height");
+                    int? width = TryGetInt32(f, "width");
 
                     int? bitrateKbps = null;
-                    if (f.TryGetProperty("averageBitrate", out var abEl) && abEl.ValueKind == JsonValueKind.Number && abEl.GetInt64() > 0)
-                        bitrateKbps = (int)Math.Round(abEl.GetInt64() / 1000.0);
-                    else if (f.TryGetProperty("bitrate", out var bEl) && bEl.ValueKind == JsonValueKind.Number && bEl.GetInt64() > 0)
-                        bitrateKbps = (int)Math.Round(bEl.GetInt64() / 1000.0);
+                    if (TryGetInt64(f, "averageBitrate") is > 0 and var abVal)
+                        bitrateKbps = (int)Math.Round(abVal / 1000.0);
+                    else if (TryGetInt64(f, "bitrate") is > 0 and var bVal)
+                        bitrateKbps = (int)Math.Round(bVal / 1000.0);
 
                     // Approximate size from bitrate * duration if contentLength was omitted
                     if (filesize is null && bitrateKbps is > 0 && duration is { TotalSeconds: > 0 })
@@ -671,7 +941,8 @@ public sealed class YouTubeService
 
                     rawFormats.Add(new YouTubeFormat(
                         itag, label, ext, filesize, height, width, vcodec, acodec,
-                        hasVideo, hasAudio, isCombined, directUrl, null, null, userAgent, bitrateKbps));
+                        hasVideo, hasAudio, isCombined, directUrl, null, null, userAgent,
+                        !hasVideo ? bitrateKbps : null, isDefaultAudio));
                 }
             }
 
@@ -781,14 +1052,15 @@ public sealed class YouTubeService
 
     // ------------------------------------------------------------------ helpers
 
-    private YouTubeVideoInfo ParseVideoInfo(JsonElement root, string originalUrl)
+    internal YouTubeVideoInfo ParseVideoInfo(JsonElement root, string originalUrl)
     {
         var id = GetString(root, "id") ?? "";
         var title = GetString(root, "title") ?? "Unknown";
         var uploader = GetString(root, "uploader");
-        var duration = root.TryGetProperty("duration", out var d) && d.ValueKind == JsonValueKind.Number
-            ? TimeSpan.FromSeconds(d.GetDouble()) : (TimeSpan?)null;
+        var duration = root.TryGetProperty("duration", out var d) && d.ValueKind == JsonValueKind.Number && d.TryGetDouble(out var dSec) && double.IsFinite(dSec) && dSec > 0
+            ? TimeSpan.FromSeconds(dSec) : (TimeSpan?)null;
         var thumbnail = GetString(root, "thumbnail");
+        var rootHeaders = GetHttpHeaders(root);
         var rootUa = GetUserAgent(root);
 
         var rawFormats = new List<YouTubeFormat>();
@@ -814,18 +1086,18 @@ public sealed class YouTubeService
                 var ext = GetString(f, "ext");
                 if (string.Equals(ext, "mhtml", StringComparison.OrdinalIgnoreCase)) continue;
 
-                var filesize = f.TryGetProperty("filesize", out var fs) && fs.ValueKind == JsonValueKind.Number ? fs.GetInt64()
-                    : f.TryGetProperty("filesize_approx", out var fsa) && fsa.ValueKind == JsonValueKind.Number ? fsa.GetInt64()
-                    : (long?)null;
-                var height = f.TryGetProperty("height", out var h) && h.ValueKind == JsonValueKind.Number ? h.GetInt32() : (int?)null;
-                var width = f.TryGetProperty("width", out var w) && w.ValueKind == JsonValueKind.Number ? w.GetInt32() : (int?)null;
-                var abr = f.TryGetProperty("abr", out var ab) && ab.ValueKind == JsonValueKind.Number && ab.GetDouble() > 0
-                    ? (int)Math.Round(ab.GetDouble())
-                    : f.TryGetProperty("tbr", out var tb) && tb.ValueKind == JsonValueKind.Number && tb.GetDouble() > 0
-                        ? (int)Math.Round(tb.GetDouble())
+                // yt-dlp frequently emits filesize_approx as a floating-point number — parse safely without FormatException.
+                var filesize = TryGetInt64(f, "filesize") ?? TryGetInt64(f, "filesize_approx");
+                var height = TryGetInt32(f, "height");
+                var width = TryGetInt32(f, "width");
+                var abr = f.TryGetProperty("abr", out var ab) && ab.ValueKind == JsonValueKind.Number && ab.TryGetDouble(out var abD) && double.IsFinite(abD) && abD > 0
+                    ? (int)Math.Round(abD)
+                    : f.TryGetProperty("tbr", out var tb) && tb.ValueKind == JsonValueKind.Number && tb.TryGetDouble(out var tbD) && double.IsFinite(tbD) && tbD > 0
+                        ? (int)Math.Round(tbD)
                         : (int?)null;
                 var vcodec = GetString(f, "vcodec");
                 var acodec = GetString(f, "acodec");
+                var fmtHeaders = GetHttpHeaders(f) ?? rootHeaders;
                 var ua = GetUserAgent(f) ?? rootUa;
 
                 var hasVideo = vcodec is not null and not "none";
@@ -833,10 +1105,14 @@ public sealed class YouTubeService
                 if (!hasVideo && !hasAudio) continue;
 
                 var isCombined = hasVideo && hasAudio;
+                var isDefaultAudio = true;
+                if (f.TryGetProperty("language_preference", out var lp) && lp.ValueKind == JsonValueKind.Number && lp.TryGetInt32(out var lpVal))
+                    isDefaultAudio = lpVal >= 0;
 
                 rawFormats.Add(new YouTubeFormat(
                     fmtId, label, ext, filesize, height, width, vcodec, acodec,
-                    hasVideo, hasAudio, isCombined, directUrl, null, null, ua, abr));
+                    hasVideo, hasAudio, isCombined, directUrl, null, null, ua,
+                    !hasVideo ? abr : null, isDefaultAudio, fmtHeaders));
             }
         }
 
@@ -853,15 +1129,17 @@ public sealed class YouTubeService
         List<YouTubeFormat> rawFormats,
         bool hasFfmpeg)
     {
-        // Find best audio-only stream (prefer m4a/aac for universal MP4 compatibility, fallback to opus/webm)
+        // Find best audio-only stream (prefer original/default audio track, then m4a/aac for MP4 compatibility)
         var bestM4aAudio = rawFormats
             .Where(f => !f.HasVideo && f.HasAudio && string.Equals(f.Extension, "m4a", StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(f => f.FileSizeApprox ?? 0)
+            .OrderByDescending(f => f.IsDefaultAudio)
+            .ThenByDescending(f => f.FileSizeApprox ?? 0)
             .FirstOrDefault();
 
         var bestAnyAudio = bestM4aAudio ?? rawFormats
             .Where(f => !f.HasVideo && f.HasAudio)
-            .OrderByDescending(f => f.FileSizeApprox ?? 0)
+            .OrderByDescending(f => f.IsDefaultAudio)
+            .ThenByDescending(f => f.FileSizeApprox ?? 0)
             .FirstOrDefault();
 
         // Attach companion audio URL to video-only formats when ffmpeg is available
@@ -878,15 +1156,15 @@ public sealed class YouTubeService
             return f;
         }).ToList();
 
-        // Build clean deduplicated VIDEO QualityOptions: one best format per resolution (descending)
+        // Build clean deduplicated VIDEO QualityOptions: one best format per normalized resolutionP (descending)
         var qualityOptions = new List<YouTubeFormat>();
         var candidateVideos = hasFfmpeg
             ? enriched.Where(f => f.HasVideo && (f.IsCombined || f.NeedsAudioMerge))
             : enriched.Where(f => f.IsCombined);
 
         foreach (var group in candidateVideos
-                     .Where(f => f.Height is > 0)
-                     .GroupBy(f => f.Height!.Value)
+                     .Where(f => f.ResolutionP is > 0)
+                     .GroupBy(f => f.ResolutionP!.Value)
                      .OrderByDescending(g => g.Key))
         {
             var bestAtHeight = group
@@ -905,11 +1183,11 @@ public sealed class YouTubeService
             if (anyVideo is not null) qualityOptions.Add(anyVideo);
         }
 
-        // Build clean deduplicated AUDIO-ONLY Options (sorted descending by bitrate / size)
+        // Build clean deduplicated AUDIO-ONLY Options (prefer default original audio track, sorted descending by bitrate)
         var audioOptions = rawFormats
             .Where(f => !f.HasVideo && f.HasAudio)
             .GroupBy(f => $"{(f.Extension ?? "m4a").ToLowerInvariant()}:{((f.AudioBitrateKbps ?? 128) / 32) * 32}")
-            .Select(g => g.OrderByDescending(x => x.FileSizeApprox ?? 0).First())
+            .Select(g => g.OrderByDescending(x => x.IsDefaultAudio).ThenByDescending(x => x.FileSizeApprox ?? 0).First())
             .OrderByDescending(f => f.AudioBitrateKbps ?? 0)
             .ThenByDescending(f => f.FileSizeApprox ?? 0)
             .ToList();
@@ -922,7 +1200,7 @@ public sealed class YouTubeService
 
         var sortedAll = enriched
             .OrderByDescending(f => f.IsCombined || f.NeedsAudioMerge)
-            .ThenByDescending(f => f.Height ?? 0)
+            .ThenByDescending(f => f.ResolutionP ?? 0)
             .ThenByDescending(f => f.FileSizeApprox ?? 0)
             .ToList();
 
@@ -940,6 +1218,35 @@ public sealed class YouTubeService
         };
     }
 
+    private static IReadOnlyDictionary<string, string>? GetHttpHeaders(JsonElement el)
+    {
+        if (!el.TryGetProperty("http_headers", out var hdrs) || hdrs.ValueKind != JsonValueKind.Object)
+            return null;
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in hdrs.EnumerateObject())
+        {
+            if (p.Value.ValueKind == JsonValueKind.String && p.Value.GetString() is { Length: > 0 } val)
+                map[p.Name] = val;
+        }
+        return map.Count > 0 ? map : null;
+    }
+
+    private static long? TryGetInt64(JsonElement el, string prop)
+    {
+        if (!el.TryGetProperty(prop, out var v) || v.ValueKind != JsonValueKind.Number) return null;
+        if (v.TryGetInt64(out var l) && l > 0) return l;
+        if (v.TryGetDouble(out var d) && double.IsFinite(d) && d > 0 && d <= long.MaxValue) return (long)Math.Round(d);
+        return null;
+    }
+
+    private static int? TryGetInt32(JsonElement el, string prop)
+    {
+        if (!el.TryGetProperty(prop, out var v) || v.ValueKind != JsonValueKind.Number) return null;
+        if (v.TryGetInt32(out var i) && i > 0) return i;
+        if (v.TryGetDouble(out var d) && double.IsFinite(d) && d > 0 && d <= int.MaxValue) return (int)Math.Round(d);
+        return null;
+    }
+
     private static string? GetUserAgent(JsonElement el)
     {
         if (el.TryGetProperty("http_headers", out var hdrs) && hdrs.ValueKind == JsonValueKind.Object)
@@ -952,6 +1259,8 @@ public sealed class YouTubeService
 
     private async Task<string> RunProcessAsync(string exePath, string[] args, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
+
         var psi = new ProcessStartInfo
         {
             FileName = exePath,
@@ -979,49 +1288,50 @@ public sealed class YouTubeService
         if (proc is null) throw new InvalidOperationException($"Failed to start {Path.GetFileName(exePath)}.");
         using var _ = proc;
 
-        var stdout = new StringBuilder();
-        var stderr = new StringBuilder();
-
-        var stdoutTask = Task.Run(async () =>
+        // Kill the child process tree immediately on cancellation so Windows pipes unblock and temp file locks release.
+        using var killReg = ct.Register(() =>
         {
-            var buffer = new char[8192];
-            int read;
-            while ((read = await proc.StandardOutput.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
-                stdout.Append(buffer, 0, read);
-        }, ct);
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+        });
 
-        var stderrTask = Task.Run(async () =>
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+
+        try
         {
-            var buffer = new char[8192];
-            int read;
-            while ((read = await proc.StandardError.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
-                stderr.Append(buffer, 0, read);
-        }, ct);
-
-        await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
-        await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+            await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+            await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            try { proc.WaitForExit(1500); } catch { }
+            throw;
+        }
 
         if (proc.ExitCode != 0)
         {
-            var err = stderr.ToString().Trim();
+            var err = (await stderrTask.ConfigureAwait(false)).Trim();
             _log.LogError("{Exe} failed (exit {Code}): {Error}", Path.GetFileName(exePath), proc.ExitCode, err);
             throw new YouTubeException($"{Path.GetFileNameWithoutExtension(exePath)} failed: {(err.Length > 200 ? err[..200] + "…" : err)}");
         }
 
-        return stdout.ToString();
+        return await stdoutTask.ConfigureAwait(false);
     }
 
     private void EnsureAvailable()
     {
-        if (_ytDlpPath is null)
-            throw new YouTubeException("yt-dlp was not found. Install yt-dlp and make sure it is in your PATH.");
+        if (!CanRunYtDlp)
+            throw new YouTubeException(_ytDlpBlocked
+                ? "yt-dlp is blocked from running on this machine."
+                : "yt-dlp was not found. Install yt-dlp and make sure it is in your PATH.");
     }
 
     private static string? FindExecutable(string exeName)
     {
         var baseName = Path.GetFileNameWithoutExtension(exeName);
 
-        // 1. Current process PATH + fresh Machine/User PATH
+        // 1. Current process PATH + fresh Machine/User PATH (strip surrounding quotes and reject relative entries)
         var paths = new List<string>();
         if (Environment.GetEnvironmentVariable("PATH") is { } p1) paths.AddRange(p1.Split(Path.PathSeparator));
         if (Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User) is { } p2) paths.AddRange(p2.Split(Path.PathSeparator));
@@ -1029,10 +1339,11 @@ public sealed class YouTubeService
 
         foreach (var dir in paths)
         {
-            if (string.IsNullOrWhiteSpace(dir)) continue;
+            var trimmed = dir.Trim().Trim('"');
+            if (string.IsNullOrWhiteSpace(trimmed) || !Path.IsPathRooted(trimmed)) continue;
             try
             {
-                var candidate = Path.Combine(dir.Trim(), exeName);
+                var candidate = Path.Combine(trimmed, exeName);
                 if (File.Exists(candidate)) return candidate;
             }
             catch { /* invalid path entry */ }
@@ -1053,13 +1364,14 @@ public sealed class YouTubeService
             if (File.Exists(path)) return path;
         }
 
-        // 3. Scan WinGet Packages folder if Links shim wasn't created
+        // 3. Scan WinGet Packages folder safely (skipping inaccessible folders instead of aborting the scan)
         var wingetPkgs = Path.Combine(localApp, "Microsoft", "WinGet", "Packages");
         if (Directory.Exists(wingetPkgs))
         {
             try
             {
-                var found = Directory.EnumerateFiles(wingetPkgs, exeName, SearchOption.AllDirectories).FirstOrDefault();
+                var opts = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
+                var found = Directory.EnumerateFiles(wingetPkgs, exeName, opts).FirstOrDefault();
                 if (found is not null) return found;
             }
             catch { /* ignore access errors */ }

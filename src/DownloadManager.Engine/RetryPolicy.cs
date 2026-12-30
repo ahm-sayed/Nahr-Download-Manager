@@ -14,9 +14,13 @@ public sealed class RetryPolicy(int maxRetries, TimeSpan baseDelay, TimeSpan max
     /// <param name="failures">1 for the first failure, 2 for the second, ...</param>
     public TimeSpan GetDelay(int failures, Exception? cause = null)
     {
-        var ms = Math.Min(baseDelay.TotalMilliseconds * Math.Pow(2, Math.Max(0, failures - 1)), maxDelay.TotalMilliseconds);
-        if (jitter > 0) ms *= 1 + (Random.Shared.NextDouble() * 2 - 1) * jitter;
-        var delay = TimeSpan.FromMilliseconds(Math.Max(0, ms));
+        var exp = Math.Min(Math.Max(0, failures - 1), 30);
+        var maxMs = Math.Max(0, maxDelay.TotalMilliseconds);
+        var rawMs = baseDelay.TotalMilliseconds <= 0 ? 0 : baseDelay.TotalMilliseconds * Math.Pow(2, exp);
+        var ms = Math.Min(rawMs, maxMs);
+        if (jitter > 0 && ms > 0) ms *= 1 + (Random.Shared.NextDouble() * 2 - 1) * jitter;
+        ms = Math.Clamp(double.IsFinite(ms) ? ms : maxMs, 0, maxMs);
+        var delay = TimeSpan.FromMilliseconds(ms);
         if (cause is DownloadHttpException { RetryAfter: { } retryAfter })
         {
             var capped = retryAfter > maxDelay ? maxDelay : retryAfter;
@@ -29,13 +33,20 @@ public sealed class RetryPolicy(int maxRetries, TimeSpan baseDelay, TimeSpan max
     {
         DownloadHttpException h => h.IsTransient,
         DownloadException => false,                                    // permanent, includes our own give-up
-        HttpRequestException { InnerException: AuthenticationException } => false, // TLS validation failure: never retry
+        _ when ContainsAuthenticationException(ex) => false,           // TLS validation failure: never retry
         HttpRequestException => true,
         IOException => true,
         TimeoutException => true,
         OperationCanceledException => true,                            // caller filters real user cancellation first
         _ => false,
     };
+
+    private static bool ContainsAuthenticationException(Exception ex)
+    {
+        for (var cur = ex; cur is not null; cur = cur.InnerException)
+            if (cur is AuthenticationException) return true;
+        return false;
+    }
 
     public async Task ExecuteAsync(
         Func<CancellationToken, Task> operation,

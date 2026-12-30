@@ -5,6 +5,9 @@
 
 const NAHR_API = "http://127.0.0.1:36775";
 const NATIVE_HOST_NAME = "com.nahr.downloader";
+const ALARM_PING = "nahr-ping";
+const ALARM_FALLBACK = "nahr-fallback";
+
 let nahrEnabled = true;
 let nahrConnected = false;
 let bypassUntil = 0;
@@ -20,17 +23,148 @@ const handledDownloadIds = new Set();
 const tabMedia = new Map();
 // Map<tabId, {iframeUrl: string, timestamp: number}> when a <video> inside a subframe starts playing
 const tabPlayingIframe = new Map();
+// Map<tabId, string> tracking last non-hash URL per tab so SPA navigations clear stale media
+const tabLastPageKey = new Map();
 // Temporary cache of request headers by requestId: Map<requestId, {referer, origin}>
 const reqHeadersCache = new Map();
+// Pending filename promises resolved by chrome.downloads.onDeterminingFilename
+const pendingFilenameResolvers = new Map(); // downloadId -> { resolve, filename }
 
-const EXCLUDED_URL_PATTERNS = [
+// Media sniffing excludes 2-second HLS segments and subtitle fragments.
+const MEDIA_SNIFF_EXCLUDED_PATTERNS = [
   /youtube\.com\/s\/search\/audio\//i,
   /googlevideo\.com\/videoplayback/i, // YouTube handled via clean watch URL + yt-dlp
   /gstatic\.com\/.*\/sounds\//i,
   /web\.whatsapp\.com\/res\/.*\.mp3/i,
   /doubleclick\.net|googlesyndication\.com/i,
-  /\.(ts|m4s|aac|vtt|srt)(\?|$)/i // skip individual 2-sec HLS fragments
+  /\.(ts|m4s|aac|vtt|srt)(\?|$)/i
 ];
+
+// Direct download interception MUST allow .ts, .aac, .vtt, .srt files users explicitly download.
+const DOWNLOAD_EXCLUDED_PATTERNS = [
+  /youtube\.com\/s\/search\/audio\//i,
+  /googlevideo\.com\/videoplayback/i,
+  /gstatic\.com\/.*\/sounds\//i,
+  /doubleclick\.net|googlesyndication\.com/i
+];
+
+function isHttpUrl(url) {
+  return typeof url === "string" && /^https?:\/\//i.test(url);
+}
+
+function getPageKey(url) {
+  try {
+    const u = new URL(url);
+    return u.origin + u.pathname + u.search;
+  } catch {
+    return url || "";
+  }
+}
+
+function sanitizeLabel(text, fallback = "Media Stream") {
+  if (typeof text !== "string") return fallback;
+  const cleaned = text.replace(/[\r\n\t]+/g, " ").trim();
+  return cleaned ? cleaned.slice(0, 200) : fallback;
+}
+
+function pruneBypassUrls() {
+  const now = Date.now();
+  for (const [u, exp] of bypassUrls) {
+    if (now >= exp) bypassUrls.delete(u);
+  }
+  while (bypassUrls.size > 200) {
+    const first = bypassUrls.keys().next().value;
+    bypassUrls.delete(first);
+  }
+}
+
+let sessionPersistTimer = null;
+function scheduleSessionPersist() {
+  if (!chrome.storage?.session) return;
+  if (sessionPersistTimer) return;
+  sessionPersistTimer = setTimeout(() => {
+    sessionPersistTimer = null;
+    persistSessionState();
+  }, 150);
+}
+
+function persistSessionState() {
+  if (!chrome.storage?.session) return;
+  pruneBypassUrls();
+  const mediaObj = {};
+  for (const [tid, list] of tabMedia) mediaObj[String(tid)] = list;
+  const iframeObj = {};
+  for (const [tid, info] of tabPlayingIframe) iframeObj[String(tid)] = info;
+  const pageKeyObj = {};
+  for (const [tid, key] of tabLastPageKey) pageKeyObj[String(tid)] = key;
+  try {
+    chrome.storage.session.set({
+      nahrTabMedia: mediaObj,
+      nahrTabPlayingIframe: iframeObj,
+      nahrTabLastPageKey: pageKeyObj,
+      nahrBypassUntil: bypassUntil,
+      nahrBypassUrls: [...bypassUrls.entries()],
+      nahrHandledIds: [...handledDownloadIds].slice(-300),
+      nahrFallbackPollUntil: fallbackPollUntil
+    });
+  } catch {}
+}
+
+const sessionReady = new Promise((resolve) => {
+  if (!chrome.storage?.session) {
+    resolve();
+    return;
+  }
+  chrome.storage.session.get(
+    [
+      "nahrTabMedia",
+      "nahrTabPlayingIframe",
+      "nahrTabLastPageKey",
+      "nahrBypassUntil",
+      "nahrBypassUrls",
+      "nahrHandledIds",
+      "nahrFallbackPollUntil"
+    ],
+    (res) => {
+      if (!chrome.runtime.lastError && res) {
+        if (res.nahrTabMedia && typeof res.nahrTabMedia === "object") {
+          for (const [k, v] of Object.entries(res.nahrTabMedia)) {
+            const tid = Number(k);
+            if (!Number.isNaN(tid) && Array.isArray(v)) tabMedia.set(tid, v);
+          }
+        }
+        if (res.nahrTabPlayingIframe && typeof res.nahrTabPlayingIframe === "object") {
+          for (const [k, v] of Object.entries(res.nahrTabPlayingIframe)) {
+            const tid = Number(k);
+            if (!Number.isNaN(tid) && v) tabPlayingIframe.set(tid, v);
+          }
+        }
+        if (res.nahrTabLastPageKey && typeof res.nahrTabLastPageKey === "object") {
+          for (const [k, v] of Object.entries(res.nahrTabLastPageKey)) {
+            const tid = Number(k);
+            if (!Number.isNaN(tid) && typeof v === "string") tabLastPageKey.set(tid, v);
+          }
+        }
+        if (typeof res.nahrBypassUntil === "number") bypassUntil = Math.max(bypassUntil, res.nahrBypassUntil);
+        if (Array.isArray(res.nahrBypassUrls)) {
+          const now = Date.now();
+          for (const pair of res.nahrBypassUrls) {
+            if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "number" && pair[1] > now) {
+              bypassUrls.set(pair[0], pair[1]);
+            }
+          }
+        }
+        if (Array.isArray(res.nahrHandledIds)) {
+          for (const id of res.nahrHandledIds) handledDownloadIds.add(id);
+        }
+        if (typeof res.nahrFallbackPollUntil === "number") {
+          fallbackPollUntil = Math.max(fallbackPollUntil, res.nahrFallbackPollUntil);
+        }
+      }
+      resolve();
+    }
+  );
+});
 
 const RES_TOKEN_RX = /(?<=[\/_\-\.\?=])(2160|1440|1080|720|576|540|480|360|240)(p)?(?=[\/_\-\.\?&]|$)/gi;
 
@@ -85,13 +219,15 @@ async function pollBrowserFallbacksOnce() {
     const data = await resp.json();
     const items = Array.isArray(data?.items) ? data.items : [];
     for (const item of items) {
-      if (!item?.url || !/^https?:\/\//i.test(item.url)) continue;
+      if (!item?.url || !isHttpUrl(item.url)) continue;
       const host = (item.host || getHostname(item.url) || "").toLowerCase();
       if (host && item.rememberHost !== false) {
         browserOnlyHosts.add(host);
         saveBrowserOnlyHosts();
       }
-      bypassUrls.set(item.url, Date.now() + 60000);
+      pruneBypassUrls();
+      bypassUrls.set(item.url, Date.now() + 90000);
+      persistSessionState();
       try {
         chrome.downloads.download({ url: item.url });
       } catch {}
@@ -99,16 +235,21 @@ async function pollBrowserFallbacksOnce() {
   } catch {}
 }
 
-function startFallbackWatcher(durationMs = 45000) {
+function startFallbackWatcher(durationMs = 300000) {
   fallbackPollUntil = Math.max(fallbackPollUntil, Date.now() + durationMs);
+  persistSessionState();
+  if (chrome.alarms) {
+    chrome.alarms.create(ALARM_FALLBACK, { periodInMinutes: 0.5 });
+  }
   if (fallbackPollTimer) return;
   fallbackPollTimer = setInterval(async () => {
     await pollBrowserFallbacksOnce();
     if (Date.now() >= fallbackPollUntil) {
       clearInterval(fallbackPollTimer);
       fallbackPollTimer = null;
+      if (chrome.alarms) chrome.alarms.clear(ALARM_FALLBACK);
     }
-  }, 1200);
+  }, 1500);
 }
 
 // ------------------------------------------------------------------ connection check & Native Messaging auto-launch
@@ -188,6 +329,18 @@ function updateBadge(tabId) {
   if (!nahrEnabled) {
     chrome.action.setBadgeText({ text: "OFF" });
     chrome.action.setBadgeBackgroundColor({ color: "#64748b" });
+    // Clear any per-tab count badges so tabs don't stay stuck showing blue numbers while paused.
+    if (chrome.tabs?.query) {
+      chrome.tabs.query({}, (tabs) => {
+        if (chrome.runtime.lastError || !Array.isArray(tabs)) return;
+        for (const t of tabs) {
+          if (t.id != null) {
+            chrome.action.setBadgeText({ tabId: t.id, text: "OFF" });
+            chrome.action.setBadgeBackgroundColor({ tabId: t.id, color: "#64748b" });
+          }
+        }
+      });
+    }
     return;
   }
   if (tabId != null) {
@@ -196,22 +349,88 @@ function updateBadge(tabId) {
     if (count > 0) chrome.action.setBadgeBackgroundColor({ tabId, color: "#2563eb" });
   } else {
     chrome.action.setBadgeText({ text: "" });
+    if (chrome.tabs?.query) {
+      chrome.tabs.query({}, (tabs) => {
+        if (chrome.runtime.lastError || !Array.isArray(tabs)) return;
+        for (const t of tabs) {
+          if (t.id != null) {
+            const count = (tabMedia.get(t.id) || []).length;
+            chrome.action.setBadgeText({ tabId: t.id, text: count > 0 ? String(count) : "" });
+            if (count > 0) chrome.action.setBadgeBackgroundColor({ tabId: t.id, color: "#2563eb" });
+          }
+        }
+      });
+    }
   }
 }
 
-checkConnection();
-setInterval(checkConnection, 20000);
+function broadcastEnabledState() {
+  if (!chrome.tabs?.query) return;
+  chrome.tabs.query({}, (tabs) => {
+    if (chrome.runtime.lastError || !Array.isArray(tabs)) return;
+    for (const t of tabs) {
+      if (t.id != null) {
+        chrome.tabs.sendMessage(t.id, { type: "nahrEnabledChanged", enabled: nahrEnabled }).catch(() => {});
+      }
+    }
+  });
+}
+
+// Use chrome.alarms (MV3-safe across service worker suspension) instead of setInterval alone.
+if (chrome.alarms) {
+  chrome.alarms.create(ALARM_PING, { periodInMinutes: 1 });
+  chrome.alarms.onAlarm.addListener(async (alarm) => {
+    await Promise.all([storageReady, sessionReady]);
+    if (alarm.name === ALARM_PING) {
+      await checkConnection();
+      if (nahrConnected) await pollBrowserFallbacksOnce();
+    } else if (alarm.name === ALARM_FALLBACK) {
+      await pollBrowserFallbacksOnce();
+      if (Date.now() >= fallbackPollUntil) {
+        chrome.alarms.clear(ALARM_FALLBACK);
+      }
+    }
+  });
+}
+
+Promise.all([storageReady, sessionReady]).then(() => {
+  checkConnection();
+  if (Date.now() < fallbackPollUntil) {
+    startFallbackWatcher(fallbackPollUntil - Date.now());
+  }
+});
 
 // ------------------------------------------------------------------ send to Nahr desktop app
 
-function getCookiesHeader(url) {
+function resolveCookieStoreId(isIncognito) {
   return new Promise((resolve) => {
-    if (!url || !chrome.cookies?.getAll) {
+    if (!chrome.cookies?.getAllCookieStores) {
       resolve(null);
       return;
     }
+    chrome.cookies.getAllCookieStores((stores) => {
+      if (chrome.runtime.lastError || !Array.isArray(stores)) {
+        resolve(null);
+        return;
+      }
+      // In Chromium, default store is "0" and incognito store is "1" (or detected via tab ids).
+      const target = isIncognito
+        ? stores.find((s) => s.id !== "0")
+        : stores.find((s) => s.id === "0") || stores[0];
+      resolve(target ? target.id : null);
+    });
+  });
+}
+
+async function getCookiesHeader(url, isIncognito = false) {
+  if (!url || !chrome.cookies?.getAll) return null;
+  const storeId = await resolveCookieStoreId(Boolean(isIncognito));
+  if (isIncognito && !storeId) return null; // Never fall back to regular profile cookies for Incognito tabs!
+
+  return new Promise((resolve) => {
     try {
-      chrome.cookies.getAll({ url }, (cookies) => {
+      const details = storeId ? { url, storeId } : { url };
+      chrome.cookies.getAll(details, (cookies) => {
         if (chrome.runtime.lastError || !cookies || cookies.length === 0) {
           resolve(null);
           return;
@@ -236,10 +455,10 @@ async function postPromptToNahr(payload) {
   return await resp.json();
 }
 
-async function sendToNahr(payload) {
+async function sendToNahr(payload, isIncognito = false) {
   const enriched = { ...payload };
-  if (!enriched.cookies && enriched.url && /^https?:\/\//i.test(enriched.url)) {
-    const cookieHeader = await getCookiesHeader(enriched.url);
+  if (!enriched.cookies && isHttpUrl(enriched.url)) {
+    const cookieHeader = await getCookiesHeader(enriched.url, isIncognito);
     if (cookieHeader) enriched.cookies = cookieHeader;
   }
 
@@ -266,12 +485,13 @@ function sortAndBroadcastTabMedia(tabId, list) {
   });
 
   if (list.length > 20) list.length = 20;
+  scheduleSessionPersist();
   updateBadge(tabId);
   chrome.tabs.sendMessage(tabId, { type: "nahrMediaUpdated", media: list }).catch(() => {});
 }
 
 function upsertSingleStream(list, entry) {
-  if (!entry || !entry.url) return;
+  if (!entry || !isHttpUrl(entry.url)) return;
   if (!entry.height) {
     entry.height = extractHeightFromUrl(entry.url) || extractHeightFromUrl(entry.label) || null;
   }
@@ -300,8 +520,9 @@ function upsertSingleStream(list, entry) {
     const byHeightIdx = list.findIndex((x) => x.mediaType === "hls" && x.height === entry.height);
     if (byHeightIdx >= 0) {
       const prev = list[byHeightIdx];
-      // Prefer the entry with bandwidth info or masterUrl
-      if ((entry.bandwidth || 0) >= (prev.bandwidth || 0)) {
+      // Replace with newer stream unless both share the exact same masterUrl and the existing entry has higher bandwidth
+      const sameMaster = entry.masterUrl && prev.masterUrl && entry.masterUrl === prev.masterUrl;
+      if (!sameMaster || (entry.bandwidth || 0) >= (prev.bandwidth || 0)) {
         list[byHeightIdx] = {
           ...prev,
           ...entry,
@@ -318,7 +539,7 @@ function upsertSingleStream(list, entry) {
 }
 
 function registerTabStream(tabId, entry) {
-  if (tabId == null || tabId < 0 || !entry) return;
+  if (tabId == null || tabId < 0 || !entry || !isHttpUrl(entry.url)) return;
   let list = tabMedia.get(tabId);
   if (!list) {
     list = [];
@@ -328,19 +549,25 @@ function registerTabStream(tabId, entry) {
   // If page-hook parsed a Master Playlist into multiple resolution variants, register all of them!
   if (Array.isArray(entry.variants) && entry.variants.length > 0) {
     const masterUrl = entry.masterUrl || entry.url;
-    // Remove any generic un-parsed placeholder for the master URL itself
+    // Replace stale HLS variants from a previous master playlist (e.g., pre-roll ad -> main movie)
     for (let i = list.length - 1; i >= 0; i--) {
-      if (list[i].url === masterUrl || (!list[i].height && list[i].mediaType === "hls")) {
+      if (
+        list[i].url === masterUrl ||
+        (!list[i].height && list[i].mediaType === "hls") ||
+        (list[i].mediaType === "hls" && list[i].masterUrl && list[i].masterUrl !== masterUrl)
+      ) {
         list.splice(i, 1);
       }
     }
     for (const v of entry.variants) {
+      if (!v || !isHttpUrl(v.url)) continue;
+      if (MEDIA_SNIFF_EXCLUDED_PATTERNS.some((rx) => rx.test(v.url))) continue;
       upsertSingleStream(list, {
         url: v.url,
         masterUrl,
-        audioUrl: v.audioUrl || null,
-        label: v.label,
-        extension: v.extension || "mp4",
+        audioUrl: isHttpUrl(v.audioUrl) ? v.audioUrl : null,
+        label: sanitizeLabel(v.label, "HLS Stream (MP4)"),
+        extension: typeof v.extension === "string" && /^[a-z0-9]{2,5}$/i.test(v.extension) ? v.extension.toLowerCase() : "mp4",
         fileSize: null,
         height: v.height || extractHeightFromUrl(v.url) || null,
         bandwidth: v.bandwidth || null,
@@ -403,10 +630,10 @@ function guessExtFromMime(mime, url) {
   if (mime) {
     const m = mime.toLowerCase();
     if (m.includes("mpegurl")) return "mp4";
+    if (m.includes("mp4a") || m.includes("audio/mp4") || m.includes("aac") || m.includes("x-m4a")) return "m4a";
     if (m.includes("mp4")) return "mp4";
     if (m.includes("webm")) return "webm";
     if (m.includes("mpeg") || m.includes("mp3")) return "mp3";
-    if (m.includes("mp4a") || m.includes("aac") || m.includes("x-m4a")) return "m4a";
     if (m.includes("ogg")) return "ogg";
     if (m.includes("wav")) return "wav";
     if (m.includes("matroska") || m.includes("mkv")) return "mkv";
@@ -424,20 +651,25 @@ chrome.webRequest.onHeadersReceived.addListener(
     const cachedHdrs = reqHeadersCache.get(details.requestId) || {};
     reqHeadersCache.delete(details.requestId);
 
-    if (details.tabId < 0 || !details.url.startsWith("http")) return;
-    if (EXCLUDED_URL_PATTERNS.some((rx) => rx.test(details.url))) return;
+    // Reject non-GET (e.g. OPTIONS CORS preflight) and non-2xx (e.g. 404/403 sibling probes)!
+    if (details.method !== "GET" || details.statusCode < 200 || details.statusCode >= 300) return;
+    if (details.tabId < 0 || !isHttpUrl(details.url)) return;
+    if (MEDIA_SNIFF_EXCLUDED_PATTERNS.some((rx) => rx.test(details.url))) return;
 
     let contentType = "";
-    let contentLength = 0;
+    let headerContentLength = 0;
+    let rangeTotalLength = 0;
     for (const h of details.responseHeaders || []) {
       const name = h.name.toLowerCase();
       if (name === "content-type") contentType = (h.value || "").toLowerCase();
-      else if (name === "content-length") contentLength = parseInt(h.value || "0", 10) || 0;
+      else if (name === "content-length") headerContentLength = parseInt(h.value || "0", 10) || 0;
       else if (name === "content-range" && h.value) {
         const m = /\/(\d+)$/.exec(h.value);
-        if (m) contentLength = parseInt(m[1], 10) || contentLength;
+        if (m) rangeTotalLength = parseInt(m[1], 10) || rangeTotalLength;
       }
     }
+    // On 206 Partial Content, Content-Range total size MUST take precedence over chunk Content-Length!
+    const contentLength = rangeTotalLength > 0 ? rangeTotalLength : headerContentLength;
 
     const isHls =
       /\.m3u8(\?|#|$)/i.test(details.url) ||
@@ -500,15 +732,89 @@ chrome.webRequest.onHeadersReceived.addListener(
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabMedia.delete(tabId);
   tabPlayingIframe.delete(tabId);
+  tabLastPageKey.delete(tabId);
+  scheduleSessionPersist();
 });
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.status === "loading" && changeInfo.url) {
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  let shouldClear = false;
+  if (changeInfo.status === "loading") {
+    shouldClear = true;
+  } else if (changeInfo.url) {
+    const nextKey = getPageKey(changeInfo.url);
+    const prevKey = tabLastPageKey.get(tabId);
+    if (nextKey !== prevKey) {
+      shouldClear = true;
+      tabLastPageKey.set(tabId, nextKey);
+    }
+  }
+  if (shouldClear) {
+    if (tab?.url) tabLastPageKey.set(tabId, getPageKey(tab.url));
     tabMedia.delete(tabId);
     tabPlayingIframe.delete(tabId);
+    scheduleSessionPersist();
+    updateBadge(tabId);
   }
 });
 
 // ------------------------------------------------------------------ download interception
+
+// Capture the server's Content-Disposition filename when Chrome determines it.
+if (chrome.downloads?.onDeterminingFilename) {
+  chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
+    const entry = pendingFilenameResolvers.get(downloadItem.id);
+    if (entry) {
+      entry.filename = downloadItem.filename || null;
+      if (entry.resolve) {
+        entry.resolve(entry.filename);
+        entry.resolve = null;
+      }
+    }
+    suggest();
+  });
+}
+
+function waitForDeterminedFilename(downloadId, timeoutMs = 280) {
+  const existing = pendingFilenameResolvers.get(downloadId);
+  if (existing && existing.filename) return Promise.resolve(existing.filename);
+  return new Promise((resolve) => {
+    const entry = existing || { resolve: null, filename: null };
+    pendingFilenameResolvers.set(downloadId, entry);
+    const timer = setTimeout(() => {
+      pendingFilenameResolvers.delete(downloadId);
+      resolve(entry.filename);
+    }, timeoutMs);
+    entry.resolve = (name) => {
+      clearTimeout(timer);
+      pendingFilenameResolvers.delete(downloadId);
+      resolve(name);
+    };
+  });
+}
+
+function isUrlBypassed(downloadItem) {
+  pruneBypassUrls();
+  const candidates = [downloadItem.finalUrl, downloadItem.url].filter(Boolean);
+  for (const u of candidates) {
+    const exp = bypassUrls.get(u);
+    if (exp && Date.now() < exp) {
+      bypassUrls.delete(u);
+      persistSessionState();
+      return true;
+    }
+  }
+  return false;
+}
+
+function isHostBrowserOnly(downloadItem, activeTabUrl) {
+  const hosts = [
+    getHostname(downloadItem.finalUrl),
+    getHostname(downloadItem.url),
+    getHostname(downloadItem.referrer),
+    getHostname(activeTabUrl)
+  ].filter(Boolean);
+  return hosts.some((h) => browserOnlyHosts.has(h));
+}
 
 chrome.downloads.onCreated.addListener(async (downloadItem) => {
   // CRITICAL: On browser startup, Chrome replays historical completed/interrupted downloads through
@@ -519,6 +825,9 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
     const startedMs = Date.parse(downloadItem.startTime);
     if (!Number.isNaN(startedMs) && Date.now() - startedMs > 30000) return;
   }
+
+  await Promise.all([storageReady, sessionReady]);
+
   if (downloadItem.id != null) {
     if (handledDownloadIds.has(downloadItem.id)) return;
     handledDownloadIds.add(downloadItem.id);
@@ -526,133 +835,180 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
       const firstId = handledDownloadIds.values().next().value;
       handledDownloadIds.delete(firstId);
     }
+    scheduleSessionPersist();
   }
 
-  await storageReady;
   if (!nahrEnabled) return;
   if (downloadItem.byExtensionId && downloadItem.byExtensionId === chrome.runtime.id) return;
   if (Date.now() < bypassUntil) return;
 
   const url = downloadItem.finalUrl || downloadItem.url;
-  if (!url || url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("chrome")) return;
-  if (EXCLUDED_URL_PATTERNS.some((rx) => rx.test(url))) return;
+  if (!isHttpUrl(url)) return;
+  if (DOWNLOAD_EXCLUDED_PATTERNS.some((rx) => rx.test(url))) return;
+  if (isUrlBypassed(downloadItem)) return;
 
-  const urlExp = bypassUrls.get(url);
-  if (urlExp && Date.now() < urlExp) {
-    bypassUrls.delete(url);
-    return;
-  }
-
-  const host = getHostname(url);
-  if (host && browserOnlyHosts.has(host)) return;
-
-  const alive = nahrConnected || (await ensureNahrRunning());
-  if (!alive) return;
-
-  try {
-    chrome.downloads.cancel(downloadItem.id);
-    chrome.downloads.erase({ id: downloadItem.id });
-  } catch {}
-
-  let fallbackReferrer = downloadItem.referrer || null;
-  if (!fallbackReferrer && chrome.tabs?.query) {
+  let activeTabUrl = null;
+  if (chrome.tabs?.query) {
     try {
       const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-      const activeUrl = tabs?.[0]?.url;
-      if (activeUrl && /^https?:\/\//i.test(activeUrl)) fallbackReferrer = activeUrl;
+      const candidate = tabs?.[0]?.url;
+      if (isHttpUrl(candidate)) activeTabUrl = candidate;
     } catch {}
   }
 
+  if (isHostBrowserOnly(downloadItem, activeTabUrl)) return;
+
+  // Pause Chrome's download immediately (never cancel/erase before Nahr confirms acceptance!),
+  // so small files don't double-download during cold start and failures cleanly resume in Chrome.
+  let pausedByUs = false;
   try {
-    await sendToNahr({
-      url,
-      filename: downloadItem.filename ? downloadItem.filename.split(/[/\\]/).pop() : null,
-      referrer: fallbackReferrer,
-      userAgent: navigator.userAgent,
-      mimeType: downloadItem.mime || null,
-      fileSize: downloadItem.totalBytes > 0 ? downloadItem.totalBytes : null,
-      mediaType: "file",
-      fromBrowserInterception: true
-    });
-    startFallbackWatcher(45000);
+    await chrome.downloads.pause(downloadItem.id);
+    pausedByUs = true;
+  } catch {}
+
+  const fallbackReferrer = isHttpUrl(downloadItem.referrer) ? downloadItem.referrer : activeTabUrl;
+  let determinedName = downloadItem.filename || null;
+  if (!determinedName) {
+    determinedName = await waitForDeterminedFilename(downloadItem.id, 260);
+  }
+
+  try {
+    const alive = (await checkConnection()) || (await ensureNahrRunning());
+    if (!alive) {
+      if (pausedByUs) {
+        try { await chrome.downloads.resume(downloadItem.id); } catch {}
+      }
+      return;
+    }
+
+    await sendToNahr(
+      {
+        url,
+        filename: determinedName ? determinedName.split(/[/\\]/).pop() : null,
+        referrer: fallbackReferrer,
+        userAgent: navigator.userAgent,
+        mimeType: downloadItem.mime || null,
+        fileSize: downloadItem.totalBytes > 0 ? downloadItem.totalBytes : null,
+        mediaType: "file",
+        fromBrowserInterception: true
+      },
+      Boolean(downloadItem.incognito)
+    );
+
+    // Only cancel & erase Chrome's download AFTER Nahr accepted it.
+    try {
+      await chrome.downloads.cancel(downloadItem.id);
+    } catch {}
+    try {
+      await chrome.downloads.erase({ id: downloadItem.id });
+    } catch {}
+
+    startFallbackWatcher(300000);
   } catch (err) {
-    console.error("[Nahr] Failed to send download:", err);
+    console.error("[Nahr] Failed to hand off download, resuming in Chrome:", err);
+    if (pausedByUs) {
+      try { await chrome.downloads.resume(downloadItem.id); } catch {}
+    }
   }
 });
 
 // ------------------------------------------------------------------ message handling
 
+function buildStatusPayload(tabId, tabUrl) {
+  const detected = tabId != null ? tabMedia.get(tabId) || [] : [];
+  const bypassSecondsLeft = Math.max(0, Math.ceil((bypassUntil - Date.now()) / 1000));
+  const siteHost = getHostname(tabUrl || "");
+  const isBrowserOnlyHost = !!(siteHost && browserOnlyHosts.has(siteHost));
+  return {
+    enabled: nahrEnabled,
+    connected: nahrConnected,
+    detectedMedia: detected,
+    bypassSecondsLeft,
+    siteHost,
+    isBrowserOnlyHost
+  };
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "iframeVideoPlaying") {
-    const tabId = sender.tab?.id;
-    if (tabId != null) {
-      const info = { iframeUrl: msg.iframeUrl || sender.url || "", timestamp: Date.now() };
-      tabPlayingIframe.set(tabId, info);
-      chrome.tabs
-        .sendMessage(tabId, {
-          type: "nahrIframeVideoPlaying",
-          iframeUrl: info.iframeUrl,
-          media: tabMedia.get(tabId) || []
-        })
-        .catch(() => {});
-    }
-    sendResponse({ ok: true });
+    sessionReady.then(() => {
+      const tabId = sender.tab?.id;
+      if (tabId != null) {
+        const info = { iframeUrl: isHttpUrl(msg.iframeUrl) ? msg.iframeUrl : sender.url || "", timestamp: Date.now() };
+        tabPlayingIframe.set(tabId, info);
+        scheduleSessionPersist();
+        chrome.tabs
+          .sendMessage(tabId, {
+            type: "nahrIframeVideoPlaying",
+            iframeUrl: info.iframeUrl,
+            media: tabMedia.get(tabId) || []
+          })
+          .catch(() => {});
+      }
+      sendResponse({ ok: true });
+    });
     return true;
   }
 
   if (msg.type === "streamDetectedFromHook") {
-    const tabId = sender.tab?.id;
-    if (tabId != null && msg.stream) {
-      registerTabStream(tabId, {
-        url: msg.stream.url,
-        masterUrl: msg.stream.masterUrl || (msg.stream.isMaster ? msg.stream.url : null),
-        label:
-          msg.stream.label ||
-          (msg.stream.isMaster ? "HLS Master Stream (Multi-Quality MP4)" : "HLS Stream (MP4)"),
-        extension: "mp4",
-        fileSize: null,
-        height: msg.stream.height || extractHeightFromUrl(msg.stream.url) || null,
-        mediaType: "hls",
-        isMaster: Boolean(msg.stream.isMaster),
-        variants: Array.isArray(msg.stream.variants) ? msg.stream.variants : null,
-        referer: msg.stream.referer || sender.url || null,
-        origin: msg.stream.origin || null
-      });
-    }
-    sendResponse({ ok: true });
+    sessionReady.then(() => {
+      const tabId = sender.tab?.id;
+      if (tabId != null && msg.stream && isHttpUrl(msg.stream.url)) {
+        if (!MEDIA_SNIFF_EXCLUDED_PATTERNS.some((rx) => rx.test(msg.stream.url))) {
+          registerTabStream(tabId, {
+            url: msg.stream.url,
+            masterUrl: isHttpUrl(msg.stream.masterUrl)
+              ? msg.stream.masterUrl
+              : msg.stream.isMaster
+                ? msg.stream.url
+                : null,
+            label: sanitizeLabel(
+              msg.stream.label,
+              msg.stream.isMaster ? "HLS Master Stream (Multi-Quality MP4)" : "HLS Stream (MP4)"
+            ),
+            extension: "mp4",
+            fileSize: null,
+            height: Number.isFinite(msg.stream.height) ? msg.stream.height : extractHeightFromUrl(msg.stream.url) || null,
+            mediaType: "hls",
+            isMaster: Boolean(msg.stream.isMaster),
+            variants: Array.isArray(msg.stream.variants) ? msg.stream.variants : null,
+            referer: isHttpUrl(msg.stream.referer) ? msg.stream.referer : sender.url || null,
+            origin: typeof msg.stream.origin === "string" ? msg.stream.origin : null
+          });
+        }
+      }
+      sendResponse({ ok: true });
+    });
     return true;
   }
 
   if (msg.type === "getStatus") {
-    const tabId = msg.tabId ?? sender.tab?.id;
-    const detected = tabId != null ? tabMedia.get(tabId) || [] : [];
-    sendResponse({ enabled: nahrEnabled, connected: nahrConnected, detectedMedia: detected });
+    Promise.all([storageReady, sessionReady]).then(() => {
+      const tabId = msg.tabId ?? sender.tab?.id;
+      const tabUrl = msg.tabUrl || sender.tab?.url || "";
+      sendResponse(buildStatusPayload(tabId, tabUrl));
+    });
     return true;
   }
 
   if (msg.type === "toggle") {
-    nahrEnabled = !nahrEnabled;
-    chrome.storage.local.set({ nahrEnabled });
-    updateBadge();
-    sendResponse({ enabled: nahrEnabled, connected: nahrConnected });
+    Promise.all([storageReady, sessionReady]).then(() => {
+      nahrEnabled = !nahrEnabled;
+      chrome.storage.local.set({ nahrEnabled });
+      updateBadge();
+      broadcastEnabledState();
+      const tabId = msg.tabId ?? sender.tab?.id;
+      const tabUrl = msg.tabUrl || sender.tab?.url || "";
+      sendResponse(buildStatusPayload(tabId, tabUrl));
+    });
     return true;
   }
 
   if (msg.type === "checkConnection") {
-    Promise.all([storageReady, checkConnection()]).then(() => {
+    Promise.all([storageReady, sessionReady, checkConnection()]).then(() => {
       const tabId = msg.tabId ?? sender.tab?.id;
-      const detected = tabId != null ? tabMedia.get(tabId) || [] : [];
-      const bypassSecondsLeft = Math.max(0, Math.ceil((bypassUntil - Date.now()) / 1000));
-      const siteHost = getHostname(msg.tabUrl || sender.tab?.url || "");
-      const isBrowserOnlyHost = !!(siteHost && browserOnlyHosts.has(siteHost));
-      sendResponse({
-        enabled: nahrEnabled,
-        connected: nahrConnected,
-        detectedMedia: detected,
-        bypassSecondsLeft,
-        siteHost,
-        isBrowserOnlyHost
-      });
+      const tabUrl = msg.tabUrl || sender.tab?.url || "";
+      sendResponse(buildStatusPayload(tabId, tabUrl));
     });
     return true;
   }
@@ -671,80 +1027,102 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "altBypass") {
-    bypassUntil = Date.now() + 4000;
-    sendResponse({ ok: true });
+    sessionReady.then(() => {
+      bypassUntil = Date.now() + 4000;
+      persistSessionState();
+      sendResponse({ ok: true });
+    });
     return true;
   }
 
   if (msg.type === "bypassTemporary") {
-    const ms = typeof msg.ms === "number" && msg.ms > 0 ? Math.min(msg.ms, 300000) : 30000;
-    bypassUntil = Date.now() + ms;
-    sendResponse({ ok: true, bypassSecondsLeft: Math.ceil(ms / 1000) });
+    sessionReady.then(() => {
+      const ms = typeof msg.ms === "number" && msg.ms > 0 ? Math.min(msg.ms, 300000) : 30000;
+      bypassUntil = Date.now() + ms;
+      persistSessionState();
+      sendResponse({ ok: true, bypassSecondsLeft: Math.ceil(ms / 1000) });
+    });
     return true;
   }
 
   if (msg.type === "getTabMedia") {
-    const tabId = sender.tab?.id ?? msg.tabId;
-    sendResponse({
-      media: tabId != null ? tabMedia.get(tabId) || [] : [],
-      playingIframe: tabId != null ? tabPlayingIframe.get(tabId) || null : null
+    Promise.all([storageReady, sessionReady]).then(() => {
+      const tabId = sender.tab?.id ?? msg.tabId;
+      sendResponse({
+        enabled: nahrEnabled,
+        media: tabId != null ? tabMedia.get(tabId) || [] : [],
+        playingIframe: tabId != null ? tabPlayingIframe.get(tabId) || null : null
+      });
     });
     return true;
   }
 
   if (msg.type === "downloadWithNahr") {
-    const tabId = sender.tab?.id ?? msg.tabId;
-    const sniffed = tabId != null ? tabMedia.get(tabId) || [] : [];
-    const playingIframe = tabId != null ? tabPlayingIframe.get(tabId) : null;
-    const payload = { ...msg.payload, userAgent: navigator.userAgent };
+    Promise.all([storageReady, sessionReady]).then(async () => {
+      const tabId = sender.tab?.id ?? msg.tabId;
+      const sniffed = tabId != null ? tabMedia.get(tabId) || [] : [];
+      const playingIframe = tabId != null ? tabPlayingIframe.get(tabId) : null;
+      const payload = { ...msg.payload, userAgent: navigator.userAgent };
 
-    if (payload.mediaType !== "youtube" && payload.mediaType !== "playlist") {
-      if (sniffed.length > 0) {
-        const chosenSniffed =
-          (payload.selectedQualityUrl && sniffed.find((s) => s.url === payload.selectedQualityUrl)) ||
-          (payload.preferredQualityKey &&
-            sniffed.find((s) => String(s.height) === String(payload.preferredQualityKey))) ||
-          sniffed[0];
-
-        if (!payload.url || !payload.url.startsWith("http") || chosenSniffed.mediaType === "hls") {
-          payload.url = chosenSniffed.url;
-          payload.masterUrl = chosenSniffed.masterUrl || payload.masterUrl || null;
-          payload.mediaType = chosenSniffed.mediaType;
-          payload.referrer = chosenSniffed.referer || payload.referrer;
-          payload.origin = chosenSniffed.origin || payload.origin;
-        }
-
-        if (!payload.qualities || payload.qualities.length === 0) {
-          payload.qualities = sniffed.map((s) => ({
-            label: s.label,
-            url: s.url,
-            audioUrl: s.audioUrl || null,
-            extension: s.extension,
-            fileSize: s.fileSize,
-            height: s.height || null,
-            bandwidth: s.bandwidth || null
-          }));
-        }
-      } else if (!payload.url || !payload.url.startsWith("http")) {
-        payload.url = (playingIframe && playingIframe.iframeUrl) || payload.pageUrl || sender.tab?.url || "";
-        payload.mediaType = "ytdlp";
+      let isIncognito = Boolean(sender.tab?.incognito);
+      if (!sender.tab && tabId != null && chrome.tabs?.get) {
+        try {
+          const tab = await chrome.tabs.get(tabId);
+          isIncognito = Boolean(tab?.incognito);
+        } catch {}
       }
-    }
 
-    const finalizeAndSend = (topTitle) => {
+      if (payload.mediaType !== "youtube" && payload.mediaType !== "playlist") {
+        if (sniffed.length > 0) {
+          const exactMatch = payload.selectedQualityUrl
+            ? sniffed.find((s) => s.url === payload.selectedQualityUrl)
+            : null;
+          const chosenSniffed =
+            exactMatch ||
+            (payload.preferredQualityKey &&
+              sniffed.find((s) => String(s.height) === String(payload.preferredQualityKey))) ||
+            sniffed[0];
+
+          // Only replace an explicit http(s) URL when the user selected that sniffed stream (never clobber an explicit DOM <video> choice).
+          if (!isHttpUrl(payload.url) || exactMatch) {
+            payload.url = chosenSniffed.url;
+            payload.masterUrl = chosenSniffed.masterUrl || payload.masterUrl || null;
+            payload.mediaType = chosenSniffed.mediaType;
+            payload.referrer = chosenSniffed.referer || payload.referrer;
+            payload.origin = chosenSniffed.origin || payload.origin;
+          }
+
+          if (!payload.qualities || payload.qualities.length === 0) {
+            payload.qualities = sniffed.map((s) => ({
+              label: s.label,
+              url: s.url,
+              audioUrl: s.audioUrl || null,
+              extension: s.extension,
+              fileSize: s.fileSize,
+              height: s.height || null,
+              bandwidth: s.bandwidth || null
+            }));
+          }
+        } else if (!isHttpUrl(payload.url)) {
+          payload.url = (playingIframe && playingIframe.iframeUrl) || payload.pageUrl || sender.tab?.url || "";
+          payload.mediaType = "ytdlp";
+        }
+      }
+
+      const topTitle = sender.tab?.title
+        ? sender.tab.title.replace(/\s*[-|–]\s*(Watch|Free|Online|YouTube).*$/i, "").trim()
+        : null;
       if (topTitle && (!payload.pageTitle || payload.pageTitle === "media" || payload.pageTitle.length < 3)) {
         payload.pageTitle = topTitle;
       }
-      sendToNahr(payload)
-        .then(() => sendResponse({ ok: true }))
-        .catch((err) => sendResponse({ ok: false, error: err.message || "Nahr is not running" }));
-    };
 
-    if (sender.tab && sender.tab.title) {
-      finalizeAndSend(sender.tab.title.replace(/\s*[-|–]\s*(Watch|Free|Online|YouTube).*$/i, "").trim());
-    } else {
-      finalizeAndSend(null);
-    }
+      try {
+        await sendToNahr(payload, isIncognito);
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({ ok: false, error: err.message || "Nahr is not running" });
+      }
+    });
     return true;
   }
 });

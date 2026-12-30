@@ -37,6 +37,7 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
     private readonly EventHandler<DownloadProgress> _onProgress;
     private readonly EventHandler<DownloadItem> _onStatus;
     private readonly YouTubeService _youtube = new();
+    private readonly CancellationTokenSource _lifetimeCts = new();
     private CancellationTokenSource? _addDialogProbeCts;
 
     private AppSettings _settings;
@@ -343,10 +344,15 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
     {
         if (_disposed) return ValueTask.CompletedTask;
         _disposed = true;
+        try { _lifetimeCts.Cancel(); } catch { }
+        _lifetimeCts.Dispose();
         _addDialogProbeCts?.Cancel();
         _addDialogProbeCts?.Dispose();
         _engine.StatusChanged -= _onStatus;
         _engine.ProgressChanged -= _onProgress;
+        foreach (var vm in Downloads) vm.Dispose();
+        foreach (var grp in _playlistGroups.Values) grp.Dispose();
+        _playlistGroups.Clear();
         return ValueTask.CompletedTask;
     }
 
@@ -390,6 +396,9 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
         var req = session.Request;
         if (req is null) return;
 
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(session.ProbeCancellationToken, _lifetimeCts.Token);
+        var ct = linkedCts.Token;
+
         session.IsProbing = true;
         try
         {
@@ -407,23 +416,29 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
                 session.ProbeStatus = Loc["yt_extracting"];
                 if (isYoutube && YouTubeService.IsPlaylistUrl(req.Url))
                 {
-                    var playlist = await _youtube.GetPlaylistInfoAsync(req.Url).ConfigureAwait(true);
-                    session.ApplyYouTubePlaylistProbe(playlist);
+                    var playlist = await _youtube.GetPlaylistInfoAsync(req.Url, ct).ConfigureAwait(true);
+                    if (!ct.IsCancellationRequested) session.ApplyYouTubePlaylistProbe(playlist);
                 }
                 else
                 {
-                    var info = await _youtube.GetVideoInfoAsync(req.Url).ConfigureAwait(true);
-                    session.ApplyYouTubeVideoProbe(info);
-                    session.ProbeStatus = "";
+                    var info = await _youtube.GetVideoInfoAsync(req.Url, ct).ConfigureAwait(true);
+                    if (!ct.IsCancellationRequested)
+                    {
+                        session.ApplyYouTubeVideoProbe(info);
+                        session.ProbeStatus = "";
+                    }
                 }
             }
             else if (HlsStreamService.LooksLikeHlsUrl(req.Url, req.MediaType) || !string.IsNullOrWhiteSpace(req.MasterUrl))
             {
                 session.ProbeStatus = Loc["yt_extracting"];
                 var probeUrl = !string.IsNullOrWhiteSpace(req.MasterUrl) ? req.MasterUrl! : req.Url;
-                var variants = await _engine.ProbeHlsQualitiesAsync(probeUrl, req.Referrer, req.Origin, req.UserAgent).ConfigureAwait(true);
-                session.ApplyHlsVariantsProbe(variants);
-                session.ProbeStatus = "";
+                var variants = await _engine.ProbeHlsQualitiesAsync(probeUrl, req.Referrer, req.Origin, req.UserAgent, ct).ConfigureAwait(true);
+                if (!ct.IsCancellationRequested)
+                {
+                    session.ApplyHlsVariantsProbe(variants);
+                    session.ProbeStatus = "";
+                }
             }
             else if (req.FromBrowserInterception && (LooksLikeSignedOrTokenizedUrl(session.Url) || req.FileSize is > 0))
             {
@@ -435,11 +450,12 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
             {
                 session.ProbeStatus = Loc["dl_probing"];
                 var probeHeaders = BuildExtensionHeaders(req);
-                var (name, len, contentType) = await _engine.QuickProbeAsync(session.Url, req.Referrer, req.UserAgent, probeHeaders).ConfigureAwait(true);
+                var (name, len, contentType) = await _engine.QuickProbeAsync(session.Url, req.Referrer, req.UserAgent, probeHeaders, ct).ConfigureAwait(true);
+                if (ct.IsCancellationRequested) return;
                 if (contentType is not null && contentType.Contains("mpegurl", StringComparison.OrdinalIgnoreCase))
                 {
-                    var variants = await _engine.ProbeHlsQualitiesAsync(session.Url, req.Referrer, req.Origin, req.UserAgent).ConfigureAwait(true);
-                    session.ApplyHlsVariantsProbe(variants);
+                    var variants = await _engine.ProbeHlsQualitiesAsync(session.Url, req.Referrer, req.Origin, req.UserAgent, ct).ConfigureAwait(true);
+                    if (!ct.IsCancellationRequested) session.ApplyHlsVariantsProbe(variants);
                 }
                 else
                 {
@@ -448,16 +464,28 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
                 session.ProbeStatus = "";
             }
         }
+        catch (OperationCanceledException)
+        {
+            session.ProbeStatus = "";
+        }
         catch (Exception ex)
         {
             session.ProbeStatus = "";
-            if (YouTubeService.IsYouTubeUrl(req.Url))
+            if (!ct.IsCancellationRequested && YouTubeService.IsYouTubeUrl(req.Url))
                 session.PreErrorMessage = Loc.Format("yt_error", ex.Message);
         }
         finally
         {
             session.IsProbing = false;
         }
+    }
+
+    private static string ResolveSafePlaylistDirectory(string baseDirectory, string groupTitle)
+    {
+        var safeFolder = DownloadManager.Core.Security.PathSafety.SanitizeFileName(groupTitle, "YouTube Playlist");
+        var playlistDir = Path.Combine(baseDirectory, safeFolder);
+        DownloadManager.Core.Security.PathSafety.EnsureInsideDirectory(baseDirectory, playlistDir);
+        return playlistDir;
     }
 
     private async Task<DownloadItemViewModel?> CommitStandaloneSessionAsync(DownloadSessionViewModel session, bool startNow)
@@ -484,7 +512,7 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
 
             if (isYoutube && YouTubeService.IsPlaylistUrl(origUrl))
             {
-                var playlist = session.ProbedPlaylistInfo ?? await _youtube.GetPlaylistInfoAsync(origUrl).ConfigureAwait(true);
+                var playlist = session.ProbedPlaylistInfo ?? await _youtube.GetPlaylistInfoAsync(origUrl, _lifetimeCts.Token).ConfigureAwait(true);
                 var selectedEntries = session.HasPlaylistEntries
                     ? session.GetSelectedPlaylistEntries()
                     : playlist.Entries;
@@ -497,36 +525,54 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
                 var groupTitle = !string.IsNullOrWhiteSpace(session.FileName)
                     ? SanitizeFileName(session.FileName)
                     : (!string.IsNullOrWhiteSpace(playlist.Title) ? playlist.Title : "YouTube Playlist");
-                var playlistDir = Path.Combine(directory, SanitizeFileName(groupTitle));
+                var playlistDir = ResolveSafePlaylistDirectory(directory, groupTitle);
 
-                var firstEntry = selectedEntries[0];
-                var firstVideoUrl = firstEntry.Url.StartsWith("http", StringComparison.OrdinalIgnoreCase)
-                    ? firstEntry.Url
-                    : $"https://www.youtube.com/watch?v={firstEntry.VideoId}";
-                var firstInfo = await _youtube.GetVideoInfoAsync(firstVideoUrl).ConfigureAwait(true);
-                var firstFmt = PickFormatForChoice(firstInfo, chosenQuality, wantAudio);
+                // Find the first downloadable entry so an unavailable/private video #1 doesn't abort the whole playlist.
                 DownloadItemViewModel? firstCreated = null;
-                if (firstFmt is not null)
+                var nextStartIndex = 0;
+                Exception? lastEntryError = null;
+                for (var i = 0; i < selectedEntries.Count; i++)
                 {
-                    firstCreated = await EnqueueYouTubeFormatAsync(
-                        firstVideoUrl, firstInfo, firstFmt, playlistDir, null, startNow, chosenQuality, wantAudio, groupId, groupTitle).ConfigureAwait(true);
+                    if (_disposed || _lifetimeCts.IsCancellationRequested) break;
+                    var entry = selectedEntries[i];
+                    var videoUrl = entry.Url.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                        ? entry.Url
+                        : $"https://www.youtube.com/watch?v={entry.VideoId}";
+                    try
+                    {
+                        var entryInfo = await _youtube.GetVideoInfoAsync(videoUrl, _lifetimeCts.Token).ConfigureAwait(true);
+                        var entryFmt = PickFormatForChoice(entryInfo, chosenQuality, wantAudio);
+                        if (entryFmt is null) continue;
+                        firstCreated = await EnqueueYouTubeFormatAsync(
+                            videoUrl, entryInfo, entryFmt, playlistDir, null, startNow, chosenQuality, wantAudio, groupId, groupTitle).ConfigureAwait(true);
+                        nextStartIndex = i + 1;
+                        break;
+                    }
+                    catch (OperationCanceledException) when (_lifetimeCts.IsCancellationRequested) { throw; }
+                    catch (Exception ex)
+                    {
+                        lastEntryError = ex;
+                    }
                 }
 
-                if (selectedEntries.Count > 1)
+                if (firstCreated is null)
+                    throw lastEntryError ?? new InvalidOperationException("No downloadable videos were found in the selected playlist entries.");
+
+                if (nextStartIndex < selectedEntries.Count)
                 {
                     var rest = new YouTubePlaylistInfo
                     {
                         Id = playlist.Id,
                         Title = groupTitle,
                         Uploader = playlist.Uploader,
-                        Entries = selectedEntries.Skip(1).ToList(),
+                        Entries = selectedEntries.Skip(nextStartIndex).ToList(),
                     };
                     _ = AddYouTubePlaylistAsync(origUrl, rest, directory, chosenQuality, wantAudio, startNow, groupId, groupTitle);
                 }
                 return firstCreated;
             }
 
-            var info = session.ProbedVideoInfo ?? await _youtube.GetVideoInfoAsync(origUrl).ConfigureAwait(true);
+            var info = session.ProbedVideoInfo ?? await _youtube.GetVideoInfoAsync(origUrl, _lifetimeCts.Token).ConfigureAwait(true);
             var format = PickFormatForChoice(info, chosenQuality, wantAudio);
             if (format is null) throw new InvalidOperationException("No downloadable media stream found.");
 
@@ -535,9 +581,20 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
             return created;
         }
 
+        // Stop any in-flight HTTP/HLS probe so it cannot mutate the live progress session after Start.
+        session.CancelBackgroundProbe();
+
         // HLS (.m3u8 / #EXTM3U) or Normal file / HTML5 video/audio stream
         var isHls = (chosenQuality?.IsHlsStream ?? false) || HlsStreamService.LooksLikeHlsUrl(url, req?.MediaType);
         var targetExt = wantAudio ? (chosenQuality?.Extension ?? "mp3") : "mp4";
+
+        if (wantAudio && !_youtube.HasFfmpeg)
+        {
+            var srcExt = Path.GetExtension(Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.LocalPath : "").TrimStart('.').ToLowerInvariant();
+            if (isHls || !string.Equals(srcExt, targetExt, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException(Loc.Format("audio_ffmpeg_required", targetExt.ToUpperInvariant()));
+        }
+
         var finalName = string.IsNullOrWhiteSpace(session.FileName) ? null : session.FileName;
         if ((isHls || wantAudio) && finalName is not null)
             finalName = EnsureExtension(SanitizeFileName(finalName), targetExt);
@@ -553,6 +610,7 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
         {
             FileName = finalName,
             Connections = _settings.DefaultConnections,
+            Priority = _settings.DefaultPriority,
             KnownTotalBytes = isHls ? null : session.KnownBytes,
             SkipInitialProbe = isHls || session.KnownBytes is > 0 || (req?.FromBrowserInterception == true && LooksLikeSignedOrTokenizedUrl(url)),
             IsHlsStream = isHls,
@@ -635,10 +693,21 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
         if (urls.Count != 1 || !YouTubeService.IsYouTubeUrl(urls[0]) || YouTubeService.IsPlaylistUrl(urls[0]))
         {
             dialog.CachedVideoInfo = null;
+            dialog.CachedVideoUrl = null;
             return;
         }
 
         var singleYtUrl = urls[0];
+        // Clear any previous video's cached metadata & probed formats immediately when the URL changes.
+        if (!string.Equals(dialog.CachedVideoUrl, singleYtUrl, StringComparison.Ordinal))
+        {
+            dialog.CachedVideoInfo = null;
+            dialog.CachedVideoUrl = null;
+            dialog.SetProbedChoices(
+                QualityChoice.CreateYouTubeVideoPresets(Loc),
+                QualityChoice.CreateAudioQualityOptions(Loc));
+        }
+
         var cts = new CancellationTokenSource();
         _addDialogProbeCts = cts;
         _ = ProbeAddDialogYouTubeAsync(dialog, singleYtUrl, cts.Token);
@@ -654,12 +723,13 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
             if (ct.IsCancellationRequested || !ReferenceEquals(AddDialog, dialog)) return;
 
             dialog.CachedVideoInfo = info;
+            dialog.CachedVideoUrl = url;
             var videoFormats = info.QualityOptions.Where(f => f.HasVideo).ToList();
             if (videoFormats.Count == 0) videoFormats = info.Formats.Where(f => f.HasVideo).ToList();
 
             var videoChoices = videoFormats.Select(fmt => new QualityChoice
             {
-                Key = fmt.Height?.ToString() ?? fmt.FormatId,
+                Key = fmt.ResolutionP?.ToString() ?? fmt.FormatId,
                 Label = fmt.DisplayLabel,
                 YouTubeFormat = fmt,
                 DirectMediaUrl = fmt.DirectUrl,
@@ -715,6 +785,7 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
         var selectedQuality = dialog.SelectedQuality;
         var wantAudio = dialog.IsAudioMode || (selectedQuality?.IsAudioMode ?? false);
         var cachedInfo = dialog.CachedVideoInfo;
+        var cachedUrl = dialog.CachedVideoUrl;
         AddDialog = null;
 
         var normalUrls = new List<string>();
@@ -750,7 +821,7 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
         if (youtubeVideoUrls.Count > 0 || youtubePlaylistUrls.Count > 0)
         {
             var (ytFailed, firstYtVm) = await AddYouTubeAsync(
-                youtubeVideoUrls, youtubePlaylistUrls, directory, startImmediately, selectedQuality, wantAudio, cachedInfo).ConfigureAwait(true);
+                youtubeVideoUrls, youtubePlaylistUrls, directory, startImmediately, selectedQuality, wantAudio, cachedInfo, cachedUrl).ConfigureAwait(true);
             failed += ytFailed;
             if (showSingleProgressWindow && firstYtVm is not null)
                 ShowProgressWindow(firstYtVm);
@@ -786,7 +857,8 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
         bool start,
         QualityChoice? selectedQuality,
         bool wantAudio,
-        YouTubeVideoInfo? cachedSingleInfo)
+        YouTubeVideoInfo? cachedSingleInfo,
+        string? cachedSingleUrl = null)
     {
         var failed = 0;
         DownloadItemViewModel? firstCreated = null;
@@ -794,13 +866,16 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
 
         foreach (var url in videoUrls)
         {
+            if (_disposed || _lifetimeCts.IsCancellationRequested) break;
             try
             {
-                var info = cachedSingleInfo is not null && videoUrls.Count == 1
-                    ? cachedSingleInfo
-                    : await _youtube.GetVideoInfoAsync(url).ConfigureAwait(true);
+                var cacheMatches = cachedSingleInfo is not null && videoUrls.Count == 1 &&
+                    (cachedSingleUrl is null || string.Equals(cachedSingleUrl, url, StringComparison.Ordinal));
+                var info = cacheMatches
+                    ? cachedSingleInfo!
+                    : await _youtube.GetVideoInfoAsync(url, _lifetimeCts.Token).ConfigureAwait(true);
 
-                var format = PickFormatForChoice(info, videoUrls.Count == 1 ? selectedQuality : new QualityChoice
+                var format = PickFormatForChoice(info, cacheMatches ? selectedQuality : new QualityChoice
                 {
                     Key = selectedQuality?.Key ?? "best",
                     Label = selectedQuality?.Label ?? "",
@@ -814,6 +889,10 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
                 var vm = await EnqueueYouTubeFormatAsync(url, info, format, directory, null, start, selectedQuality, wantAudio).ConfigureAwait(true);
                 firstCreated ??= vm;
             }
+            catch (OperationCanceledException) when (_lifetimeCts.IsCancellationRequested)
+            {
+                break;
+            }
             catch (Exception)
             {
                 failed++;
@@ -822,6 +901,7 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
 
         foreach (var url in playlistUrls)
         {
+            if (_disposed || _lifetimeCts.IsCancellationRequested) break;
             failed += await AddYouTubePlaylistAsync(url, null, directory, selectedQuality, wantAudio, start).ConfigureAwait(true);
         }
 
@@ -840,16 +920,19 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
         string? explicitGroupTitle = null)
     {
         var failed = 0;
+        var ct = _lifetimeCts.Token;
         try
         {
-            var playlist = preloaded ?? await _youtube.GetPlaylistInfoAsync(playlistUrl).ConfigureAwait(true);
+            if (_disposed || ct.IsCancellationRequested) return 0;
+            var playlist = preloaded ?? await _youtube.GetPlaylistInfoAsync(playlistUrl, ct).ConfigureAwait(true);
+            if (_disposed || ct.IsCancellationRequested) return 0;
             StatusMessage = Loc.Format("yt_downloading_playlist", playlist.Entries.Count);
 
             var groupId = explicitGroupId ?? ("pl:" + (string.IsNullOrWhiteSpace(playlist.Id)
                 ? (YouTubeService.ExtractPlaylistId(playlistUrl) ?? Guid.NewGuid().ToString("N")[..10])
                 : playlist.Id));
             var groupTitle = explicitGroupTitle ?? (!string.IsNullOrWhiteSpace(playlist.Title) ? playlist.Title : "YouTube Playlist");
-            var playlistDir = Path.Combine(directory, SanitizeFileName(groupTitle));
+            var playlistDir = ResolveSafePlaylistDirectory(directory, groupTitle);
 
             var templateChoice = new QualityChoice
             {
@@ -862,25 +945,35 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
 
             foreach (var entry in playlist.Entries)
             {
+                if (_disposed || ct.IsCancellationRequested) break;
                 try
                 {
                     var videoUrl = entry.Url.StartsWith("http", StringComparison.OrdinalIgnoreCase)
                         ? entry.Url
                         : $"https://www.youtube.com/watch?v={entry.VideoId}";
 
-                    var info = await _youtube.GetVideoInfoAsync(videoUrl).ConfigureAwait(true);
+                    var info = await _youtube.GetVideoInfoAsync(videoUrl, ct).ConfigureAwait(true);
+                    if (_disposed || ct.IsCancellationRequested) break;
                     var format = PickFormatForChoice(info, templateChoice, wantAudio);
                     if (format is null) { failed++; continue; }
 
                     await EnqueueYouTubeFormatAsync(
                         videoUrl, info, format, playlistDir, null, start, templateChoice, wantAudio, groupId, groupTitle).ConfigureAwait(true);
                 }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
                 catch
                 {
                     failed++;
                 }
             }
-            StatusMessage = "";
+            if (!_disposed) StatusMessage = "";
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // App is shutting down
         }
         catch
         {
@@ -901,36 +994,61 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
         string? groupId = null,
         string? groupTitle = null)
     {
-        var directUrl = await _youtube.GetDirectUrlAsync(videoUrl, format).ConfigureAwait(true);
+        var directUrl = await _youtube.GetDirectUrlAsync(videoUrl, format, _lifetimeCts.Token).ConfigureAwait(true);
         var ext = wantAudio ? (chosenQuality?.Extension ?? "mp3") : format.EffectiveExtension;
-        var fileName = !string.IsNullOrWhiteSpace(customFileName)
-            ? EnsureExtension(SanitizeFileName(customFileName), ext)
-            : $"{SanitizeFileName(info.Title)}.{ext}";
 
         Func<string, CancellationToken, Task>? postProcess = null;
-        if (wantAudio && _youtube.HasFfmpeg)
+        if (wantAudio)
         {
             var bitrate = chosenQuality?.AudioBitrateKbps ?? 192;
             var needsConvert = !string.Equals(ext, format.Extension, StringComparison.OrdinalIgnoreCase) || bitrate > 0 || format.HasVideo;
             if (needsConvert)
             {
-                postProcess = (partPath, ct) => _youtube.ConvertToAudioAsync(partPath, ext, bitrate, ct);
+                if (_youtube.HasFfmpeg)
+                    postProcess = (partPath, ct) => _youtube.ConvertToAudioAsync(partPath, ext, bitrate, ct);
+                else if (!format.HasVideo && !string.IsNullOrWhiteSpace(format.Extension))
+                    ext = format.Extension!; // keep real native container extension instead of bogus .mp3
+                else
+                    throw new InvalidOperationException(Loc.Format("audio_ffmpeg_required", ext.ToUpperInvariant()));
             }
         }
-        else if (!wantAudio && format.NeedsAudioMerge && _youtube.HasFfmpeg && !string.IsNullOrWhiteSpace(format.AudioDirectUrl))
+        else if (format.NeedsAudioMerge && _youtube.HasFfmpeg && !string.IsNullOrWhiteSpace(format.AudioDirectUrl))
         {
             var audioUrl = format.AudioDirectUrl!;
             var ua = format.UserAgent;
             postProcess = (partPath, ct) => _youtube.MergeAudioIntoPartAsync(partPath, audioUrl, ua, ct);
         }
 
+        var fileName = !string.IsNullOrWhiteSpace(customFileName)
+            ? EnsureExtension(SanitizeFileName(customFileName), ext)
+            : $"{SanitizeFileName(info.Title)}.{ext}";
+
+        string? referer = null;
+        string? origin = null;
+        Dictionary<string, string>? extraHeaders = null;
+        if (format.HttpHeaders is { Count: > 0 })
+        {
+            foreach (var kvp in format.HttpHeaders)
+            {
+                if (kvp.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)) continue;
+                if (kvp.Key.Equals("Referer", StringComparison.OrdinalIgnoreCase)) { referer = kvp.Value; continue; }
+                if (kvp.Key.Equals("Origin", StringComparison.OrdinalIgnoreCase)) { origin = kvp.Value; continue; }
+                extraHeaders ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                extraHeaders[kvp.Key] = kvp.Value;
+            }
+        }
+
         var item = await _engine.AddAsync(new AddDownloadRequest(directUrl, directory)
         {
             FileName = fileName,
             Connections = _settings.DefaultConnections,
+            Priority = _settings.DefaultPriority,
             KnownTotalBytes = format.FileSizeApprox,
             SkipInitialProbe = true,
             UserAgent = format.UserAgent,
+            Referer = referer,
+            Origin = origin,
+            ExtraHeaders = extraHeaders,
             PostProcessAsync = postProcess,
             GroupId = groupId,
             GroupTitle = groupTitle,
@@ -957,19 +1075,9 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
         return fileName + cleanExt;
     }
 
-    /// <summary>Removes characters that are invalid in file names.</summary>
-    private static string SanitizeFileName(string name)
-    {
-        var invalid = Path.GetInvalidFileNameChars();
-        var sb = new System.Text.StringBuilder(name.Length);
-        foreach (var c in name)
-        {
-            if (Array.IndexOf(invalid, c) < 0) sb.Append(c);
-            else sb.Append('_');
-        }
-        if (sb.Length > 200) sb.Length = 200;
-        return sb.ToString().Trim();
-    }
+    /// <summary>Sanitizes file/folder names via PathSafety (blocking '..', trailing dots, and Windows reserved names).</summary>
+    private static string SanitizeFileName(string name) =>
+        DownloadManager.Core.Security.PathSafety.SanitizeFileName(name, "download");
 
     private async Task<(int Failed, DownloadItemViewModel? FirstCreated)> AddManyAsync(
         IReadOnlyList<string> urls, string directory, int connections, bool start)
@@ -982,7 +1090,11 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
             await gate.WaitAsync().ConfigureAwait(true);
             try
             {
-                var item = await _engine.AddAsync(new AddDownloadRequest(url, directory) { Connections = connections }).ConfigureAwait(true);
+                var item = await _engine.AddAsync(new AddDownloadRequest(url, directory)
+                {
+                    Connections = connections,
+                    Priority = _settings.DefaultPriority,
+                }).ConfigureAwait(true);
                 var vm = GetOrCreateViewModel(item);
                 firstVm ??= vm;
                 if (start) await _engine.StartAsync(item.Id).ConfigureAwait(true);
@@ -1101,10 +1213,12 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
         try
         {
             _removed.Add(id);
+            _browserIntercepted.Remove(id);
             if (_byId.Remove(id, out var vm))
             {
                 Downloads.Remove(vm);
                 if (ReferenceEquals(SelectedDownload, vm)) SelectedDownload = null;
+                vm.Dispose();
             }
             await _engine.RemoveAsync(id, deleteFile: deleteFile).ConfigureAwait(true);
             Refilter();
@@ -1124,7 +1238,9 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
 
         if (item.Status == DownloadStatus.Completed)
         {
-            var body = string.IsNullOrWhiteSpace(item.FilePath) ? Loc["notif_done_body"] : item.FilePath;
+            var body = string.IsNullOrWhiteSpace(item.FilePath)
+                ? Loc["dl_completed_msg"]
+                : Loc.Format("notif_done_body", item.FilePath);
             if (item.NeedsHtmlWarning)
             {
                 body = Loc["html_warning"] + " " + body;
@@ -1279,9 +1395,12 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
             desired.Add(groupVm);
         }
 
-        // Remove stale playlist groups whose items were all removed
+        // Remove and dispose stale playlist groups whose items were all removed
         foreach (var oldGid in _playlistGroups.Keys.Where(k => Downloads.All(x => x.GroupId != k)).ToList())
-            _playlistGroups.Remove(oldGid);
+        {
+            if (_playlistGroups.Remove(oldGid, out var staleGroup))
+                staleGroup.Dispose();
+        }
 
         SyncCollection(VisibleDownloads, desired);
         RefreshSelectionCounts();
@@ -1322,27 +1441,31 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
     {
         var speed = 0.0;
         var active = 0;
-        var inFlight = new List<DownloadItemViewModel>();
+        var activeItems = new List<DownloadItemViewModel>();
         foreach (var d in Downloads)
         {
             speed += d.Speed;
-            if (d.Status is DownloadStatus.Probing or DownloadStatus.Downloading) active++;
-            if (d.Status is DownloadStatus.Queued or DownloadStatus.Probing or DownloadStatus.Downloading)
-                inFlight.Add(d);
+            if (d.Status is DownloadStatus.Probing or DownloadStatus.Downloading)
+            {
+                active++;
+                activeItems.Add(d);
+            }
         }
         ActiveCount = active;
         TotalSpeedText = Format.Speed(speed);
 
-        HasFloatingTracker = inFlight.Count > 0;
-        if (inFlight.Count > 0)
+        // Only show the always-on-top Floating Tracker when at least one download is actively running/probing
+        // (unstarted "Download Later" Queued items must not pin the widget at 0% indefinitely).
+        HasFloatingTracker = activeItems.Count > 0;
+        if (activeItems.Count > 0)
         {
-            var primary = inFlight.FirstOrDefault(d => d.Status == DownloadStatus.Downloading) ?? inFlight[0];
-            var avgPct = inFlight.Average(d => d.ProgressPercent);
+            var primary = activeItems.FirstOrDefault(d => d.Status == DownloadStatus.Downloading) ?? activeItems[0];
+            var avgPct = activeItems.Average(d => d.ProgressPercent);
             FloatingPercent = Math.Clamp(avgPct, 0, 100);
             FloatingPercentText = Format.Percent(FloatingPercent);
-            FloatingTitleText = inFlight.Count == 1
+            FloatingTitleText = activeItems.Count == 1
                 ? primary.FileName
-                : $"({inFlight.Count}) {primary.FileName}";
+                : $"({activeItems.Count}) {primary.FileName}";
         }
         else
         {
@@ -1367,13 +1490,40 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
         RefreshCounts();
     }
 
+    public async Task RemoveManyAsync(IReadOnlyList<DownloadItemViewModel> items, bool deleteFile)
+    {
+        if (items.Count == 0) return;
+        if (deleteFile)
+        {
+            var prompt = items.Count == 1
+                ? Loc.Format("confirm_delete", items[0].FileName)
+                : Loc.Format("confirm_delete_many", items.Count);
+            if (!_shell.Confirm(prompt)) return;
+        }
+        foreach (var item in items.ToList())
+            await RemoveCoreAsync(item, deleteFile).ConfigureAwait(true);
+        Refilter();
+        RefreshCounts();
+    }
+
     private async Task RemoveCoreAsync(DownloadItemViewModel item, bool deleteFile)
     {
         _removed.Add(item.Id);
-        await _engine.RemoveAsync(item.Id, deleteFile).ConfigureAwait(true);
+        try
+        {
+            await _engine.RemoveAsync(item.Id, deleteFile).ConfigureAwait(true);
+        }
+        catch
+        {
+            // Roll back _removed if engine removal failed (e.g. locked file) so future status updates aren't permanently frozen.
+            _removed.Remove(item.Id);
+            throw;
+        }
+        _browserIntercepted.Remove(item.Id);
         _byId.Remove(item.Id);
         if (ReferenceEquals(_selected, item)) SelectedDownload = null;
         Downloads.Remove(item);
+        item.Dispose();
     }
 
     public void OnItemCheckedChanged(DownloadItemViewModel item)
@@ -1385,13 +1535,16 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
         RefreshSelectionCounts();
     }
 
-    private void RefreshSelectionCounts()
-    {
-        CheckedCount = Downloads.Count(d => d.IsChecked);
-
-        var visibleLeafItems = VisibleDownloads
+    private List<DownloadItemViewModel> GetVisibleLeafItems() =>
+        VisibleDownloads
             .SelectMany(row => row.IsPlaylistGroup ? (IEnumerable<DownloadItemViewModel>)row.Children : [row])
             .ToList();
+
+    private void RefreshSelectionCounts()
+    {
+        var visibleLeafItems = GetVisibleLeafItems();
+        // Scope CheckedCount and bulk actions strictly to currently visible items so hidden checked items are never silently modified/deleted.
+        CheckedCount = visibleLeafItems.Count(d => d.IsChecked);
 
         _suppressSelectAllCascade = true;
         try
@@ -1413,25 +1566,25 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
 
     public async Task ResumeCheckedAsync()
     {
-        foreach (var d in Downloads.Where(d => d.IsChecked && d.CanStart).ToList())
+        foreach (var d in GetVisibleLeafItems().Where(d => d.IsChecked && d.CanStart).ToList())
             await _engine.StartAsync(d.Id).ConfigureAwait(true);
     }
 
     public async Task PauseCheckedAsync()
     {
-        foreach (var d in Downloads.Where(d => d.IsChecked && d.CanPause).ToList())
+        foreach (var d in GetVisibleLeafItems().Where(d => d.IsChecked && d.CanPause).ToList())
             await _engine.PauseAsync(d.Id).ConfigureAwait(true);
     }
 
     public async Task CancelCheckedAsync()
     {
-        foreach (var d in Downloads.Where(d => d.IsChecked && d.CanCancel).ToList())
+        foreach (var d in GetVisibleLeafItems().Where(d => d.IsChecked && d.CanCancel).ToList())
             await _engine.CancelAsync(d.Id).ConfigureAwait(true);
     }
 
     public async Task RemoveCheckedAsync()
     {
-        var targets = Downloads.Where(d => d.IsChecked).ToList();
+        var targets = GetVisibleLeafItems().Where(d => d.IsChecked).ToList();
         if (targets.Count == 0) return;
         foreach (var d in targets)
             await RemoveCoreAsync(d, deleteFile: false).ConfigureAwait(true);
@@ -1441,7 +1594,7 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
 
     public async Task DeleteCheckedFilesAsync()
     {
-        var targets = Downloads.Where(d => d.IsChecked).ToList();
+        var targets = GetVisibleLeafItems().Where(d => d.IsChecked).ToList();
         if (targets.Count == 0) return;
         if (!_shell.Confirm(Loc.Format("confirm_delete_many", targets.Count))) return;
 
@@ -1459,7 +1612,8 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
     public void OpenFolder(DownloadItemViewModel item)
     {
         var folder = Path.GetDirectoryName(item.FilePath);
-        if (!string.IsNullOrEmpty(folder) && Directory.Exists(folder)) _shell.OpenFolder(item.Status == DownloadStatus.Completed ? item.FilePath : folder);
+        if (!string.IsNullOrEmpty(folder) && Directory.Exists(folder))
+            _shell.OpenFolder(item.Status == DownloadStatus.Completed && File.Exists(item.FilePath) ? item.FilePath : folder);
     }
 
     // ------------------------------------------------------------------ bulk actions
@@ -1471,7 +1625,8 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
 
     public async Task ResumeAllAsync()
     {
-        foreach (var d in Downloads.Where(d => d.Status == DownloadStatus.Paused).ToList()) await _engine.StartAsync(d.Id).ConfigureAwait(true);
+        foreach (var d in Downloads.Where(d => d.Status is DownloadStatus.Paused or DownloadStatus.Queued).ToList())
+            await _engine.StartAsync(d.Id).ConfigureAwait(true);
     }
 
     /// <summary>
@@ -1481,7 +1636,7 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
     {
         var directory = _settings.DownloadDirectory;
 
-        if (YouTubeService.IsYouTubeUrl(url) && _youtube.IsAvailable)
+        if (YouTubeService.IsYouTubeUrl(url))
         {
             if (YouTubeService.IsPlaylistUrl(url))
                 await AddYouTubeAsync([], [url], directory, start: true, null, wantAudio: false, null).ConfigureAwait(true);
@@ -1494,6 +1649,7 @@ public sealed class MainViewModel : ObservableObject, IDownloadActions, IAsyncDi
         {
             FileName = fileName,
             Connections = _settings.DefaultConnections,
+            Priority = _settings.DefaultPriority,
             Referer = referrer,
         }).ConfigureAwait(true);
         await _engine.StartAsync(item.Id).ConfigureAwait(true);

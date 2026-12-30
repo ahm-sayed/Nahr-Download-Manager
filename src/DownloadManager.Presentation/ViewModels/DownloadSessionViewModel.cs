@@ -16,17 +16,22 @@ namespace DownloadManager.Presentation.ViewModels;
 /// Supports switching between Video and Audio download modes (each with its own dedicated quality list)
 /// before clicking Start Download, then transitions into Live Download Progress mode.
 /// </summary>
-public sealed class DownloadSessionViewModel : ObservableObject
+public sealed class DownloadSessionViewModel : ObservableObject, IDisposable
 {
     private readonly Localizer _loc;
     private readonly Func<string?, string?> _pickFolder;
     private readonly Func<DownloadSessionViewModel, bool, Task<DownloadItemViewModel?>>? _commitPreDownloadAsync;
     private readonly Action<Guid, long>? _setSpeedLimit;
     private readonly PropertyChangedEventHandler _onItemPropertyChanged;
+    private readonly PropertyChangedEventHandler _onLocPropertyChanged;
+    private readonly CancellationTokenSource _probeCts = new();
     private readonly List<QualityChoice> _videoQualities = new();
     private readonly List<QualityChoice> _audioQualities = new();
 
     private DownloadItemViewModel? _item;
+    private bool _disposed;
+    private bool _suppressFileNameUserFlag;
+    private bool _userEditedFileName;
     private string _url = "";
     private string _fileName = "";
     private string _baseTitle = "";
@@ -212,10 +217,11 @@ public sealed class DownloadSessionViewModel : ObservableObject
         Preset2048Command = new RelayCommand(() => SetSpeedPreset(2048));
         Preset5120Command = new RelayCommand(() => SetSpeedPreset(5120));
 
-        loc.PropertyChanged += (_, e) =>
+        _onLocPropertyChanged = (_, e) =>
         {
             if (e.PropertyName is "Item[]" or nameof(Localizer.IsRtl)) OnPropertyChanged(string.Empty);
         };
+        loc.PropertyChanged += _onLocPropertyChanged;
     }
 
     /// <summary>Creates a session directly in Live Progress mode for an existing <see cref="DownloadItemViewModel"/>.</summary>
@@ -243,15 +249,22 @@ public sealed class DownloadSessionViewModel : ObservableObject
         Preset2048Command = new RelayCommand(() => SetSpeedPreset(2048));
         Preset5120Command = new RelayCommand(() => SetSpeedPreset(5120));
 
-        loc.PropertyChanged += (_, e) =>
+        _onLocPropertyChanged = (_, e) =>
         {
             if (e.PropertyName is "Item[]" or nameof(Localizer.IsRtl)) OnPropertyChanged(string.Empty);
         };
+        loc.PropertyChanged += _onLocPropertyChanged;
 
         AttachItem(item);
     }
 
     public ExtensionDownloadRequest? Request { get; }
+    public string OriginalRequestUrl => Request?.Url ?? _url;
+    public CancellationToken ProbeCancellationToken => _probeCts.Token;
+    public void CancelBackgroundProbe()
+    {
+        try { _probeCts.Cancel(); } catch (ObjectDisposedException) { }
+    }
     public Task? BackgroundProbeTask { get; set; }
     public YouTubeVideoInfo? ProbedVideoInfo { get; set; }
     public YouTubePlaylistInfo? ProbedPlaylistInfo { get; set; }
@@ -327,11 +340,25 @@ public sealed class DownloadSessionViewModel : ObservableObject
         {
             if (Set(ref _fileName, value))
             {
+                if (!_suppressFileNameUserFlag)
+                {
+                    _userEditedFileName = true;
+                    var stem = Path.GetFileNameWithoutExtension(value ?? "");
+                    if (!string.IsNullOrWhiteSpace(stem))
+                        _baseTitle = stem;
+                }
                 _categoryKey = Categorizer.ForFileName(value);
                 OnPropertyChanged(nameof(CategoryText));
                 OnPropertyChanged(nameof(WindowTitle));
             }
         }
+    }
+
+    private void SetFileNameInternal(string value)
+    {
+        _suppressFileNameUserFlag = true;
+        try { FileName = value; }
+        finally { _suppressFileNameUserFlag = false; }
     }
 
     public string DestinationDirectory
@@ -384,6 +411,7 @@ public sealed class DownloadSessionViewModel : ObservableObject
                 (StartDownloadCommand as AsyncRelayCommand)?.RaiseCanExecuteChanged();
                 (DownloadLaterCommand as AsyncRelayCommand)?.RaiseCanExecuteChanged();
                 OnPropertyChanged(nameof(ActionStatusText));
+                OnPropertyChanged(nameof(HasActionStatus));
             }
         }
     }
@@ -393,7 +421,11 @@ public sealed class DownloadSessionViewModel : ObservableObject
         get => _probeStatus;
         set
         {
-            if (Set(ref _probeStatus, value)) OnPropertyChanged(nameof(ActionStatusText));
+            if (Set(ref _probeStatus, value))
+            {
+                OnPropertyChanged(nameof(ActionStatusText));
+                OnPropertyChanged(nameof(HasActionStatus));
+            }
         }
     }
 
@@ -549,9 +581,10 @@ public sealed class DownloadSessionViewModel : ObservableObject
 
     public void ApplyYouTubeVideoProbe(YouTubeVideoInfo info)
     {
+        if (!_isPreDownload || _disposed) return;
         ProbedVideoInfo = info;
         IsMediaClip = true;
-        if (!string.IsNullOrWhiteSpace(info.Title))
+        if (!_userEditedFileName && !string.IsNullOrWhiteSpace(info.Title))
         {
             _baseTitle = SanitizeBaseName(info.Title);
         }
@@ -644,12 +677,13 @@ public sealed class DownloadSessionViewModel : ObservableObject
 
     public void ApplyYouTubePlaylistProbe(YouTubePlaylistInfo playlist)
     {
+        if (!_isPreDownload || _disposed) return;
         ProbedPlaylistInfo = playlist;
         IsMediaClip = true;
-        if (!string.IsNullOrWhiteSpace(playlist.Title))
+        if (!_userEditedFileName && !string.IsNullOrWhiteSpace(playlist.Title))
         {
             _baseTitle = SanitizeBaseName(playlist.Title);
-            FileName = _baseTitle;
+            SetFileNameInternal(_baseTitle);
         }
 
         PlaylistEntries.Clear();
@@ -668,7 +702,7 @@ public sealed class DownloadSessionViewModel : ObservableObject
 
     public void ApplyHlsVariantsProbe(IReadOnlyList<(string Label, string Url, string? AudioUrl)> variants)
     {
-        if (variants.Count == 0) return;
+        if (!_isPreDownload || _disposed || variants.Count == 0) return;
 
         // If the browser extension already provided multiple distinct resolution variants and probing a single URL
         // only returned 1 media playlist, preserve the richer multi-quality list from the browser!
@@ -735,17 +769,18 @@ public sealed class DownloadSessionViewModel : ObservableObject
 
     public void ApplyHttpProbe(string probedName, long? contentLength, string? contentType = null)
     {
-        if (string.IsNullOrWhiteSpace(Request?.Filename) && !string.IsNullOrWhiteSpace(probedName))
+        if (!_isPreDownload || _disposed) return;
+        if (!_userEditedFileName && string.IsNullOrWhiteSpace(Request?.Filename) && !string.IsNullOrWhiteSpace(probedName))
         {
             _baseTitle = Path.GetFileNameWithoutExtension(probedName);
             if (_isMediaClip && _isAudioMode)
             {
                 var ext = _selectedQuality?.Extension ?? "mp3";
-                FileName = $"{_baseTitle}.{ext}";
+                SetFileNameInternal($"{_baseTitle}.{ext}");
             }
             else
             {
-                FileName = probedName;
+                SetFileNameInternal(probedName);
             }
         }
 
@@ -781,7 +816,7 @@ public sealed class DownloadSessionViewModel : ObservableObject
         }
         else if (_knownBytes is null or <= 0)
         {
-            if (!_selectedQuality?.IsHlsStream == true)
+            if (_selectedQuality?.IsHlsStream != true)
                 SizeText = _loc["unknown_size"];
         }
     }
@@ -824,7 +859,7 @@ public sealed class DownloadSessionViewModel : ObservableObject
         var ext = q.Extension ?? (_isAudioMode ? "mp3" : "mp4");
         if (!string.IsNullOrWhiteSpace(_baseTitle) && ProbedPlaylistInfo is null)
         {
-            FileName = $"{_baseTitle}.{ext.TrimStart('.')}";
+            SetFileNameInternal($"{_baseTitle}.{ext.TrimStart('.')}");
         }
         _categoryKey = _isAudioMode ? "Music" : Categorizer.ForFileName(FileName);
         OnPropertyChanged(nameof(CategoryText));
@@ -918,17 +953,21 @@ public sealed class DownloadSessionViewModel : ObservableObject
         return ext is ".mp4" or ".webm" or ".mkv" or ".mov" or ".avi" or ".mp3" or ".m4a" or ".ogg" or ".wav" or ".flac";
     }
 
-    private static string SanitizeBaseName(string name)
+    private static string SanitizeBaseName(string name) =>
+        DownloadManager.Core.Security.PathSafety.SanitizeFileName(name, "download");
+
+    public void Dispose()
     {
-        var invalid = Path.GetInvalidFileNameChars();
-        var sb = new System.Text.StringBuilder(name.Length);
-        foreach (var c in name)
+        if (_disposed) return;
+        _disposed = true;
+        _loc.PropertyChanged -= _onLocPropertyChanged;
+        if (_item is not null)
         {
-            sb.Append(Array.IndexOf(invalid, c) < 0 ? c : '_');
+            _item.PropertyChanged -= _onItemPropertyChanged;
+            _item = null;
         }
-        if (sb.Length > 180) sb.Length = 180;
-        var clean = sb.ToString().Trim();
-        return clean.Length > 0 ? clean : "download";
+        try { _probeCts.Cancel(); } catch { }
+        _probeCts.Dispose();
     }
 
     private static string GuessDefaultExtension(ExtensionDownloadRequest req, bool audioMode) =>

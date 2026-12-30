@@ -29,6 +29,8 @@ internal sealed class QueueManager : IDownloadQueue, IDisposable
 
     private readonly object _sync = new();
     private readonly LinkedList<Waiter> _pending = new();
+    private readonly Dictionary<Guid, int> _priorityOverrides = new();
+    private readonly Dictionary<Guid, DateTimeOffset?> _scheduledOverrides = new();
     private readonly Dictionary<string, int> _categoryActive = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, int> _categoryLimits = new(StringComparer.OrdinalIgnoreCase);
     private readonly int _initialConcurrency;
@@ -57,7 +59,11 @@ internal sealed class QueueManager : IDownloadQueue, IDisposable
         lock (_sync)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            var waiter = new Waiter(item, _sequence++);
+            var waiter = new Waiter(item, _sequence++)
+            {
+                Priority = _priorityOverrides.TryGetValue(item.Id, out var prio) ? prio : item.Priority,
+                ScheduledStart = _scheduledOverrides.TryGetValue(item.Id, out var sched) ? sched : null,
+            };
             waiter.Node = _pending.AddLast(waiter);
             if (ct.CanBeCanceled)
                 waiter.Registration = ct.Register(() => Cancel(waiter, ct));
@@ -70,6 +76,7 @@ internal sealed class QueueManager : IDownloadQueue, IDisposable
     {
         lock (_sync)
         {
+            _priorityOverrides[itemId] = priority;
             var waiter = _pending.FirstOrDefault(w => w.Item.Id == itemId);
             if (waiter is null) return;
             waiter.Priority = priority;
@@ -81,10 +88,23 @@ internal sealed class QueueManager : IDownloadQueue, IDisposable
     {
         lock (_sync)
         {
+            var utc = startAt?.ToUniversalTime();
+            if (utc is null) _scheduledOverrides.Remove(itemId);
+            else _scheduledOverrides[itemId] = utc;
+
             var waiter = _pending.FirstOrDefault(w => w.Item.Id == itemId);
             if (waiter is null) return;
-            waiter.ScheduledStart = startAt?.ToUniversalTime();
+            waiter.ScheduledStart = utc;
             PumpLocked();
+        }
+    }
+
+    internal void ForgetItem(Guid itemId)
+    {
+        lock (_sync)
+        {
+            _priorityOverrides.Remove(itemId);
+            _scheduledOverrides.Remove(itemId);
         }
     }
 
@@ -152,6 +172,7 @@ internal sealed class QueueManager : IDownloadQueue, IDisposable
             _pending.Remove(chosen.Node!);
             chosen.Node = null;
             chosen.Registration.Unregister();
+            _scheduledOverrides.Remove(chosen.Item.Id);
             var chosenCategory = CategoryOf(chosen.Item);
             _active++;
             _categoryActive[chosenCategory] = _categoryActive.GetValueOrDefault(chosenCategory) + 1;

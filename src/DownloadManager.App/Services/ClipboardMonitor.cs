@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Threading;
 using DownloadManager.Presentation.Services;
 
 namespace DownloadManager.App.Services;
@@ -19,6 +20,8 @@ public sealed class ClipboardMonitor : IDisposable
     private readonly HwndSource _source;
     private readonly HwndSourceHook _hook;
     private readonly IntPtr _hwnd;
+    private readonly DispatcherTimer _retryTimer;
+    private int _retryAttempts;
     private string? _lastText;
     private bool _started;
     private bool _disposed;
@@ -38,6 +41,12 @@ public sealed class ClipboardMonitor : IDisposable
         _hwnd = _source.Handle;
         _hook = WndProc;
         _source.AddHook(_hook);
+        _retryTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
+        _retryTimer.Tick += (_, _) =>
+        {
+            _retryTimer.Stop();
+            if (!_disposed && _started) ReadClipboard(isRetry: true);
+        };
     }
 
     /// <summary>Raised on the UI thread with the absolute URLs found in newly copied clipboard text.</summary>
@@ -57,6 +66,8 @@ public sealed class ClipboardMonitor : IDisposable
     /// <summary>Stops listening for clipboard updates. Calling it again while stopped does nothing.</summary>
     public void Stop()
     {
+        _retryTimer.Stop();
+        _retryAttempts = 0;
         if (!_started) return;
         _started = false;
         RemoveClipboardFormatListener(_hwnd);
@@ -78,11 +89,13 @@ public sealed class ClipboardMonitor : IDisposable
         if (msg != WmClipboardUpdate) return IntPtr.Zero;
 
         handled = true;
-        ReadClipboard();
+        _retryAttempts = 0;
+        _retryTimer.Stop();
+        ReadClipboard(isRetry: false);
         return IntPtr.Zero;
     }
 
-    private void ReadClipboard()
+    private void ReadClipboard(bool isRetry)
     {
         string text;
         try
@@ -91,12 +104,23 @@ public sealed class ClipboardMonitor : IDisposable
         }
         catch (ExternalException)
         {
-            // Another process holds the clipboard open (or it is in an unusable format); the next
-            // WM_CLIPBOARDUPDATE will try again, so there is nothing useful to report here.
+            // Another process briefly holds the clipboard open; retry a few times before giving up.
+            if (!isRetry) _retryAttempts = 0;
+            if (_retryAttempts < 3)
+            {
+                _retryAttempts++;
+                _retryTimer.Start();
+            }
             return;
         }
 
-        if (string.IsNullOrEmpty(text)) return;
+        _retryAttempts = 0;
+        if (string.IsNullOrEmpty(text))
+        {
+            // Reset _lastText when non-text data (image/file) is copied so re-copying the previous URL later is detected.
+            _lastText = null;
+            return;
+        }
         if (string.Equals(text, _lastText, StringComparison.Ordinal)) return; // Same content, ignore.
         _lastText = text;
 

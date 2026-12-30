@@ -24,7 +24,8 @@ internal sealed class DownloadJob(
     ILogger log,
     Action<DownloadItem> onStatus,
     Action<DownloadProgress> onProgress,
-    Func<string, CancellationToken, Task>? postProcess = null)
+    Func<string, CancellationToken, Task>? postProcess = null,
+    Func<DownloadItem, string>? publishFinalFile = null)
 {
     private readonly RetryPolicy _retry = RetryPolicy.From(options);
     private readonly SpeedMeter _meter = new();
@@ -90,12 +91,10 @@ internal sealed class DownloadJob(
         ReconcileWithProbe(probe, segmented);
 
         // Check if this looks like an HTML page instead of a file
-        if (probe.ContentType is not null &&
+        var isHtml = probe.ContentType is not null &&
             (probe.ContentType.StartsWith("text/html", StringComparison.OrdinalIgnoreCase) ||
-             probe.ContentType.StartsWith("application/xhtml", StringComparison.OrdinalIgnoreCase)))
-        {
-            item.NeedsHtmlWarning = true;
-        }
+             probe.ContentType.StartsWith("application/xhtml", StringComparison.OrdinalIgnoreCase));
+        item.NeedsHtmlWarning = isHtml ? true : null;
 
         Directory.CreateDirectory(Path.GetDirectoryName(item.FilePath)!);
         try
@@ -121,8 +120,7 @@ internal sealed class DownloadJob(
                         && item.TotalBytes == probe.ContentLength
                         && ValidatorsMatch(probe)
                         && SegmentsConsistent(item.TotalBytes!.Value)
-                        && File.Exists(item.TempFilePath)
-                        && new FileInfo(item.TempFilePath).Length == item.TotalBytes;
+                        && TempFileHasExpectedLength(item.TempFilePath, item.TotalBytes!.Value);
             if (valid)
             {
                 log.LogInformation("Resuming {Url} at {Done}/{Total} bytes", UrlRedactor.Redact(item.Url), item.DownloadedBytes, item.TotalBytes);
@@ -156,6 +154,16 @@ internal sealed class DownloadJob(
         return expectedStart == total;
     }
 
+    private static bool TempFileHasExpectedLength(string path, long expectedLength)
+    {
+        try
+        {
+            return File.Exists(path) && new FileInfo(path).Length == expectedLength;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
     private void ResetProgress()
     {
         item.Segments = new List<SegmentInfo>();
@@ -165,17 +173,23 @@ internal sealed class DownloadJob(
 
     private void ApplyDownloadHeaders(HttpRequestMessage req)
     {
+        var originalUri = Uri.TryCreate(item.Url, UriKind.Absolute, out var ou) ? ou : null;
+        var targetUri = req.RequestUri;
+        var stripSensitive = originalUri is not null && targetUri is not null && !EngineHttp.SameOrigin(originalUri, targetUri);
+        var downgraded = originalUri is not null && targetUri is not null &&
+                         string.Equals(originalUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+                         string.Equals(targetUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase);
 
         // Per-download User-Agent
         if (!string.IsNullOrWhiteSpace(item.UserAgent))
         {
             req.Headers.UserAgent.Clear();
-            req.Headers.UserAgent.ParseAdd(item.UserAgent);
+            req.Headers.TryAddWithoutValidation("User-Agent", item.UserAgent);
         }
 
         // Referer: only an explicit value supplied by the user (or later by a browser extension).
         // Never derived or guessed — deriving one to satisfy a site's referer check would be circumvention.
-        if (!string.IsNullOrWhiteSpace(item.Referer))
+        if (!downgraded && !string.IsNullOrWhiteSpace(item.Referer))
         {
             try
             {
@@ -188,21 +202,26 @@ internal sealed class DownloadJob(
         if (!string.IsNullOrWhiteSpace(item.Accept))
         {
             req.Headers.Accept.Clear();
-            req.Headers.Accept.ParseAdd(item.Accept);
+            req.Headers.TryAddWithoutValidation("Accept", item.Accept);
         }
 
         // Per-download Accept-Language
         if (!string.IsNullOrWhiteSpace(item.AcceptLanguage))
         {
             req.Headers.AcceptLanguage.Clear();
-            req.Headers.AcceptLanguage.ParseAdd(item.AcceptLanguage);
+            req.Headers.TryAddWithoutValidation("Accept-Language", item.AcceptLanguage);
         }
 
-        // Extra headers
+        // Extra headers (never send redacted placeholders or leak credentials across origins)
         if (item.ExtraHeaders is { Count: > 0 })
         {
             foreach (var kvp in item.ExtraHeaders)
             {
+                if (string.IsNullOrWhiteSpace(kvp.Key) ||
+                    string.Equals(kvp.Value, HeaderSanitiser.Redacted, StringComparison.Ordinal))
+                    continue;
+                if ((stripSensitive || downgraded) && EngineHttp.IsSensitiveHeader(kvp.Key))
+                    continue;
                 if (req.Headers.Contains(kvp.Key))
                 {
                     req.Headers.Remove(kvp.Key);
@@ -210,6 +229,34 @@ internal sealed class DownloadJob(
                 req.Headers.TryAddWithoutValidation(kvp.Key, kvp.Value);
             }
         }
+    }
+
+    private static bool HasNonIdentityContentEncoding(HttpResponseMessage resp) =>
+        resp.Content.Headers.ContentEncoding.Any(e => !string.Equals(e, "identity", StringComparison.OrdinalIgnoreCase));
+
+    private static Stream WrapDecompressionStreamIfNeeded(Stream rawStream, HttpResponseMessage resp, out bool decompressed)
+    {
+        decompressed = false;
+        var encodings = resp.Content.Headers.ContentEncoding
+            .Where(e => !string.Equals(e, "identity", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (encodings.Count == 0) return rawStream;
+
+        Stream current = rawStream;
+        // Apply decoders in reverse order of Content-Encoding header (RFC 9110 §8.4).
+        for (var i = encodings.Count - 1; i >= 0; i--)
+        {
+            var enc = encodings[i].Trim().ToLowerInvariant();
+            current = enc switch
+            {
+                "gzip" or "x-gzip" => new System.IO.Compression.GZipStream(current, System.IO.Compression.CompressionMode.Decompress, leaveOpen: false),
+                "deflate" => new System.IO.Compression.DeflateStream(current, System.IO.Compression.CompressionMode.Decompress, leaveOpen: false),
+                "br" => new System.IO.Compression.BrotliStream(current, System.IO.Compression.CompressionMode.Decompress, leaveOpen: false),
+                _ => throw new DownloadException($"Unsupported Content-Encoding '{encodings[i]}' returned by server."),
+            };
+        }
+        decompressed = true;
+        return current;
     }
 
     // ---------------------------------------------------------------- segmented mode
@@ -224,7 +271,7 @@ internal sealed class DownloadJob(
         }
 
         OpenTempFile(FileMode.OpenOrCreate);
-        if (RandomAccess.GetLength(_handle!) != total) RandomAccess.SetLength(_handle!, total);
+        if (GetFileLength(_handle!) != total) SetFileLength(_handle!, total);
 
         await SetStatusAsync(DownloadStatus.Downloading).ConfigureAwait(false);
         _meter.Start();
@@ -498,6 +545,7 @@ internal sealed class DownloadJob(
         using var req = new HttpRequestMessage(HttpMethod.Get, item.FinalUrl);
         ApplyDownloadHeaders(req);
         req.Headers.Range = new RangeHeaderValue(start, end);
+        req.Headers.AcceptEncoding.Clear();
         req.Headers.AcceptEncoding.ParseAdd("identity");
         ApplyIfRange(req);
 
@@ -564,6 +612,8 @@ internal sealed class DownloadJob(
     private void ValidateSegmentResponse(HttpResponseMessage resp, long start, long end)
     {
         CheckValidators(resp);
+        if (HasNonIdentityContentEncoding(resp))
+            throw new RangeNotHonoredException("The server returned a compressed Content-Encoding despite requesting identity.");
 
         switch (resp.StatusCode)
         {
@@ -611,7 +661,7 @@ internal sealed class DownloadJob(
             {
                 // Without range support a retry has to start from byte zero.
                 item.SingleStreamBytes = 0;
-                RandomAccess.SetLength(_handle!, 0);
+                SetFileLength(_handle!, 0);
                 _meter.Start();
                 await SingleAttemptAsync(t).ConfigureAwait(false);
             }, ct, OnRetry("download")).ConfigureAwait(false);
@@ -629,6 +679,7 @@ internal sealed class DownloadJob(
     {
         using var req = new HttpRequestMessage(HttpMethod.Get, item.FinalUrl);
         ApplyDownloadHeaders(req);
+        req.Headers.AcceptEncoding.Clear();
         req.Headers.AcceptEncoding.ParseAdd("identity");
         using var resp = await HttpProbe.SendForHeadersAsync(http, req, options.ResponseHeadersTimeout, ct).ConfigureAwait(false);
 
@@ -648,7 +699,8 @@ internal sealed class DownloadJob(
         }
 
         var declared = resp.Content.Headers.ContentLength;
-        await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var rawStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await using var stream = WrapDecompressionStreamIfNeeded(rawStream, resp, out var decompressed);
         var buffer = ArrayPool<byte>.Shared.Rent(options.BufferSize);
         try
         {
@@ -678,7 +730,7 @@ internal sealed class DownloadJob(
             ArrayPool<byte>.Shared.Return(buffer);
         }
 
-        if (declared is { } d && item.SingleStreamBytes != d)
+        if (!decompressed && declared is { } d && item.SingleStreamBytes != d)
             throw new IOException($"The connection closed after {item.SingleStreamBytes} of {d} bytes.");
     }
 
@@ -695,18 +747,18 @@ internal sealed class DownloadJob(
                 throw new DownloadIntegrityException($"Segment {incomplete.Index} is incomplete.");
             if (item.DownloadedBytes != expected || item.Segments.Sum(s => s.Length) != expected)
                 throw new DownloadIntegrityException("Segment sizes do not add up to the file size.");
-            if (RandomAccess.GetLength(_handle!) != expected)
+            if (GetFileLength(_handle!) != expected)
                 throw new DownloadIntegrityException("The temporary file has an unexpected size.");
         }
         else
         {
             expected = item.SingleStreamBytes;
-            RandomAccess.SetLength(_handle!, expected);
+            SetFileLength(_handle!, expected);
             item.TotalBytes = expected;
         }
 
         var handle = _handle!;
-        await Task.Run(() => RandomAccess.FlushToDisk(handle)).ConfigureAwait(false);
+        await Task.Run(() => FlushHandleToDisk(handle)).ConfigureAwait(false);
         CloseHandle();
 
         if (postProcess is not null)
@@ -718,27 +770,63 @@ internal sealed class DownloadJob(
             item.SingleStreamBytes = expected;
         }
 
-        var target = item.FilePath;
-        if (File.Exists(target))
-            target = PathSafety.GetUniqueFilePath(Path.GetDirectoryName(target)!, Path.GetFileName(target));
-        try
+        string target;
+        if (publishFinalFile is not null)
         {
-            File.Move(item.TempFilePath, target, overwrite: false);
+            target = publishFinalFile(item);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        else
         {
-            throw new DownloadFileException($"Could not move the finished file into place: {ex.Message}", ex);
+            target = item.FilePath;
+            if (File.Exists(target))
+                target = PathSafety.GetUniqueFilePath(Path.GetDirectoryName(target)!, Path.GetFileName(target));
+            try
+            {
+                File.Move(item.TempFilePath, target, overwrite: false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new DownloadFileException($"Could not move the finished file into place: {ex.Message}", ex);
+            }
         }
 
         item.FilePath = target;
         item.FileName = Path.GetFileName(target);
         item.ErrorMessage = null;
+        item.StatusCode = null;
         item.CompletedAt = DateTimeOffset.UtcNow;
         await SetStatusAsync(DownloadStatus.Completed).ConfigureAwait(false);
         log.LogInformation("Completed {Url}: {Bytes} bytes", UrlRedactor.Redact(item.Url), expected);
     }
 
     // ---------------------------------------------------------------- plumbing
+
+    private static long GetFileLength(SafeFileHandle handle)
+    {
+        try { return RandomAccess.GetLength(handle); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new DownloadFileException($"Could not inspect temporary file: {ex.Message}", ex);
+        }
+    }
+
+    private static void SetFileLength(SafeFileHandle handle, long length)
+    {
+        try { RandomAccess.SetLength(handle, length); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new DownloadFileException($"Could not resize temporary file: {ex.Message}", ex);
+        }
+    }
+
+    private static void FlushHandleToDisk(SafeFileHandle handle)
+    {
+        try { RandomAccess.FlushToDisk(handle); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new DownloadFileException($"Could not flush file to disk: {ex.Message}", ex);
+        }
+    }
 
     private void OpenTempFile(FileMode mode)
     {
@@ -776,7 +864,7 @@ internal sealed class DownloadJob(
         DownloadStateMachine.EnsureTransition(item.Status, status);
         item.Status = status;
         await PersistAsync(flush: false).ConfigureAwait(false);
-        onStatus(item.Snapshot());
+        onStatus(item.SanitisedSnapshot());
         onProgress(BuildProgress());
     }
 

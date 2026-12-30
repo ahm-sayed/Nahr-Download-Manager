@@ -34,6 +34,7 @@ public partial class DownloadWindow : Window
         {
             viewModel.RequestClose -= Close;
             viewModel.PropertyChanged -= OnSessionPropertyChanged;
+            viewModel.Dispose();
         };
     }
 

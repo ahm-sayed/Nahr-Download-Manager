@@ -9,15 +9,41 @@
   const IS_TOP = window === window.top;
   const IS_YOUTUBE = /(^|\.)youtube\.com$/i.test(location.hostname);
   const ICON_URL = chrome.runtime.getURL("icons/icon16.png");
+  const POST_ORIGIN = location.origin && location.origin !== "null" ? location.origin : "*";
 
+  let nahrEnabled = true;
   let detectedTabMedia = [];
   let iframePlayingInfo = null;
   let dismissedUntilUrlChange = false;
-  let lastPageHref = location.href;
+  let lastPageKey = location.origin + location.pathname + location.search;
   let pinnedTarget = null;
   let isHoveringBar = false;
   let openMenuMode = null; // null | "video" | "audio"
   let fullscreenIdleTimer = null;
+  let rafSyncPending = false;
+
+  function currentPageKey() {
+    return location.origin + location.pathname + location.search;
+  }
+
+  function resetOnPageChangeIfNeeded() {
+    const key = currentPageKey();
+    if (key !== lastPageKey) {
+      lastPageKey = key;
+      dismissedUntilUrlChange = false;
+      detectedTabMedia = [];
+      iframePlayingInfo = null;
+      pinnedTarget = null;
+      closeQualityMenu();
+      return true;
+    }
+    return false;
+  }
+
+  function hideBarCompletely() {
+    closeQualityMenu();
+    if (barEl) barEl.classList.remove("visible");
+  }
 
   const YT_VIDEO_PRESETS = [
     { key: "best", badge: "AUTO", label: "Best Available Quality (Auto / 4K)" },
@@ -35,18 +61,21 @@
     { key: "m4a:64", badge: "64K", label: "M4A — 64 kbps (Low Data)" }
   ];
 
-  // ------------------------------------------------------------------ Relay MAIN-world HLS hook (including buffered document_start streams)
+  // ------------------------------------------------------------------ Relay MAIN-world HLS hook (strictly same-window)
   window.addEventListener("message", (e) => {
+    if (e.source !== window) return;
     if (e.data && e.data.__nahrStreamDetected) {
       try {
-        chrome.runtime.sendMessage({ type: "streamDetectedFromHook", stream: e.data });
+        chrome.runtime.sendMessage({ type: "streamDetectedFromHook", stream: e.data }, () => {
+          void chrome.runtime.lastError;
+        });
       } catch {}
     }
   });
 
   // Request any streams that page-hook.js caught at document_start before content.js loaded
   try {
-    window.postMessage({ __nahrRequestStreams: true }, "*");
+    window.postMessage({ __nahrRequestStreams: true }, POST_ORIGIN);
   } catch {}
 
   // ------------------------------------------------------------------ Alt+Click bypass & Outside Click Close Menu
@@ -55,7 +84,9 @@
     (e) => {
       if (e.altKey) {
         try {
-          chrome.runtime.sendMessage({ type: "altBypass" });
+          chrome.runtime.sendMessage({ type: "altBypass" }, () => {
+            void chrome.runtime.lastError;
+          });
         } catch {}
       }
       if (openMenuMode && !isHoveringBar) {
@@ -68,25 +99,34 @@
   // ------------------------------------------------------------------ Background Stream & Iframe Notifications
   chrome.runtime.onMessage.addListener((msg) => {
     if (!msg) return;
-    if (msg.type === "nahrMediaUpdated") {
-      detectedTabMedia = msg.media || [];
-      if (IS_TOP && !dismissedUntilUrlChange) {
+    if (msg.type === "nahrEnabledChanged") {
+      nahrEnabled = Boolean(msg.enabled);
+      if (!nahrEnabled) hideBarCompletely();
+      else if (IS_TOP && !dismissedUntilUrlChange) syncPersistentBar();
+    } else if (msg.type === "nahrMediaUpdated") {
+      if (Array.isArray(msg.media)) detectedTabMedia = msg.media;
+      if (nahrEnabled && IS_TOP && !dismissedUntilUrlChange) {
         syncPersistentBar();
         if (openMenuMode === "video") renderQualityMenu("video");
       }
     } else if (msg.type === "nahrIframeVideoPlaying") {
       iframePlayingInfo = { iframeUrl: msg.iframeUrl };
-      if (msg.media) detectedTabMedia = msg.media;
-      if (IS_TOP && !dismissedUntilUrlChange) syncPersistentBar();
+      if (Array.isArray(msg.media) && msg.media.length > 0) detectedTabMedia = msg.media;
+      if (nahrEnabled && IS_TOP && !dismissedUntilUrlChange) syncPersistentBar();
     }
   });
 
   try {
     chrome.runtime.sendMessage({ type: "getTabMedia" }, (res) => {
-      if (!res) return;
-      if (res.media && res.media.length > 0) detectedTabMedia = res.media;
+      if (chrome.runtime.lastError || !res) return;
+      if (typeof res.enabled === "boolean") nahrEnabled = res.enabled;
+      if (Array.isArray(res.media) && res.media.length > 0) detectedTabMedia = res.media;
       if (res.playingIframe) iframePlayingInfo = res.playingIframe;
-      if (!dismissedUntilUrlChange) syncPersistentBar();
+      if (!nahrEnabled) {
+        hideBarCompletely();
+      } else if (!dismissedUntilUrlChange) {
+        syncPersistentBar();
+      }
     });
   } catch {}
 
@@ -96,18 +136,17 @@
     if (!el || (el.tagName !== "VIDEO" && el.tagName !== "AUDIO")) return;
     if (el.tagName === "AUDIO" && el.duration && el.duration < 4) return;
 
-    if (location.href !== lastPageHref) {
-      lastPageHref = location.href;
-      dismissedUntilUrlChange = false;
-    }
+    resetOnPageChangeIfNeeded();
 
     if (!IS_TOP) {
       try {
-        chrome.runtime.sendMessage({ type: "iframeVideoPlaying", iframeUrl: location.href });
+        chrome.runtime.sendMessage({ type: "iframeVideoPlaying", iframeUrl: location.href }, () => {
+          void chrome.runtime.lastError;
+        });
       } catch {}
     }
 
-    if (!dismissedUntilUrlChange) {
+    if (nahrEnabled && !dismissedUntilUrlChange) {
       syncPersistentBar(el);
     }
   }
@@ -131,8 +170,39 @@
   let closeBtn = null;
   let toastEl = null;
 
+  function mountHostIntoTopLayer() {
+    if (!hostEl) return;
+    const fsEl = document.fullscreenElement;
+    // Prefer Popover API (promotes hostEl into the browser's Top Layer above fullscreen video without reparenting).
+    if (typeof hostEl.showPopover === "function") {
+      try {
+        if (!hostEl.hasAttribute("popover")) {
+          hostEl.setAttribute("popover", "manual");
+          hostEl.style.cssText =
+            "position:fixed;inset:0;width:0;height:0;margin:0;padding:0;border:none;background:transparent;overflow:visible;z-index:2147483647;pointer-events:none;";
+        }
+        if (!hostEl.isConnected) document.documentElement.appendChild(hostEl);
+        if (!hostEl.matches(":popover-open")) hostEl.showPopover();
+        return;
+      } catch {}
+    }
+    // Fallback for browsers without Popover API: mount inside fullscreen container when possible.
+    const desiredParent = fsEl && fsEl.tagName !== "VIDEO" ? fsEl : document.documentElement;
+    if (hostEl.parentNode !== desiredParent) {
+      try { desiredParent.appendChild(hostEl); } catch {}
+    }
+  }
+
+  document.addEventListener("fullscreenchange", () => {
+    if (hostEl) mountHostIntoTopLayer();
+    if (nahrEnabled && !dismissedUntilUrlChange) syncPersistentBar();
+  });
+
   function ensureMiniBar() {
-    if (hostEl && document.documentElement.contains(hostEl)) return;
+    if (hostEl && hostEl.isConnected) {
+      mountHostIntoTopLayer();
+      return;
+    }
 
     hostEl = document.createElement("div");
     hostEl.style.cssText = "position:fixed;top:0;left:0;width:0;height:0;z-index:2147483647;pointer-events:none;";
@@ -379,7 +449,7 @@
     shadow.appendChild(barEl);
     shadow.appendChild(menuEl);
     shadow.appendChild(toastEl);
-    document.documentElement.appendChild(hostEl);
+    mountHostIntoTopLayer();
 
     const onEnter = () => {
       isHoveringBar = true;
@@ -444,7 +514,7 @@
     // Refresh latest tab media from background before showing menu
     try {
       chrome.runtime.sendMessage({ type: "getTabMedia" }, (res) => {
-        if (res && Array.isArray(res.media) && res.media.length > 0) {
+        if (!chrome.runtime.lastError && res && Array.isArray(res.media) && res.media.length > 0) {
           detectedTabMedia = res.media;
         }
         renderQualityMenu(mode);
@@ -504,6 +574,20 @@
     }));
   }
 
+  function createMenuItemButton(badgeText, labelText, isAudioBadge) {
+    const btn = document.createElement("button");
+    btn.className = "idm-menu-item";
+    const badgeSpan = document.createElement("span");
+    badgeSpan.className = isAudioBadge ? "idm-badge audio" : "idm-badge";
+    badgeSpan.textContent = String(badgeText || "");
+    const lblSpan = document.createElement("span");
+    lblSpan.className = "idm-item-lbl";
+    lblSpan.textContent = String(labelText || "");
+    btn.appendChild(badgeSpan);
+    btn.appendChild(lblSpan);
+    return btn;
+  }
+
   function renderQualityMenu(mode) {
     ensureMiniBar();
     openMenuMode = mode;
@@ -511,18 +595,21 @@
     videoBtn.classList.toggle("active", mode === "video");
     audioBtn.classList.toggle("active", mode === "audio");
 
-    menuEl.innerHTML = "";
+    menuEl.textContent = "";
 
     const hdr = document.createElement("div");
     hdr.className = "idm-menu-hdr";
-    hdr.innerHTML = `<span>${mode === "audio" ? "Select Audio Quality" : "Select Video Quality"}</span><span>Nahr</span>`;
+    const hdrTitle = document.createElement("span");
+    hdrTitle.textContent = mode === "audio" ? "Select Audio Quality" : "Select Video Quality";
+    const hdrBrand = document.createElement("span");
+    hdrBrand.textContent = "Nahr";
+    hdr.appendChild(hdrTitle);
+    hdr.appendChild(hdrBrand);
     menuEl.appendChild(hdr);
 
     if (mode === "audio") {
       for (const a of AUDIO_QUALITY_PRESETS) {
-        const btn = document.createElement("button");
-        btn.className = "idm-menu-item";
-        btn.innerHTML = `<span class="idm-badge audio">${a.badge}</span><span class="idm-item-lbl">${a.label}</span>`;
+        const btn = createMenuItemButton(a.badge, a.label, true);
         btn.addEventListener("click", (e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -540,9 +627,7 @@
     } else {
       const options = buildAvailableVideoOptions();
       for (const opt of options) {
-        const btn = document.createElement("button");
-        btn.className = "idm-menu-item";
-        btn.innerHTML = `<span class="idm-badge">${opt.badge}</span><span class="idm-item-lbl">${opt.label}</span>`;
+        const btn = createMenuItemButton(opt.badge, opt.label, false);
         btn.addEventListener("click", (e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -602,10 +687,23 @@
 
   // ------------------------------------------------------------------ Find Active / Visible Video & Audio Players
 
+  function isYouTubeVideoPage() {
+    const p = location.pathname;
+    return (
+      p === "/watch" ||
+      p.startsWith("/shorts/") ||
+      p.startsWith("/live/") ||
+      p.startsWith("/embed/") ||
+      p.startsWith("/playlist")
+    );
+  }
+
   function findCandidatePlayers() {
+    if (IS_YOUTUBE && !isYouTubeVideoPage()) return [];
     const results = [];
 
     for (const el of document.querySelectorAll("video, audio")) {
+      if (IS_YOUTUBE && el.closest("ytd-video-preview, #inline-preview-player")) continue;
       const isAudio = el.tagName === "AUDIO";
       const r = el.getBoundingClientRect();
       if (!isAudio && (r.width < 150 || r.height < 85)) continue;
@@ -723,12 +821,13 @@
   }
 
   function syncPersistentBar(preferredMediaEl = null) {
-    if (location.href !== lastPageHref) {
-      lastPageHref = location.href;
-      dismissedUntilUrlChange = false;
-      closeQualityMenu();
+    resetOnPageChangeIfNeeded();
+    if (!nahrEnabled || dismissedUntilUrlChange) {
+      hideBarCompletely();
+      return;
     }
-    if (dismissedUntilUrlChange) return;
+    // Bail out immediately in non-top, non-fullscreen iframes to avoid unnecessary DOM queries & layout reflows.
+    if (!IS_TOP && !document.fullscreenElement) return;
 
     const candidates = findCandidatePlayers();
     if (candidates.length === 0) {
@@ -752,26 +851,37 @@
     }
   }
 
-  window.addEventListener("scroll", () => syncPersistentBar(), { passive: true });
-  window.addEventListener("resize", () => syncPersistentBar(), { passive: true });
-  setInterval(() => {
-    if (!document.hidden && !dismissedUntilUrlChange && (!document.fullscreenElement || isHoveringBar || openMenuMode)) {
+  function scheduleSyncBar() {
+    if (!nahrEnabled || (!IS_TOP && !document.fullscreenElement)) return;
+    if (!barEl && detectedTabMedia.length === 0 && !iframePlayingInfo && !document.querySelector("video, audio")) return;
+    if (rafSyncPending) return;
+    rafSyncPending = true;
+    requestAnimationFrame(() => {
+      rafSyncPending = false;
       syncPersistentBar();
-    }
-  }, 1200);
+    });
+  }
+
+  window.addEventListener("scroll", scheduleSyncBar, { passive: true });
+  window.addEventListener("resize", scheduleSyncBar, { passive: true });
+  setInterval(() => {
+    if (document.hidden || !nahrEnabled || dismissedUntilUrlChange) return;
+    if (!IS_TOP && !document.fullscreenElement) return;
+    if (document.fullscreenElement && !isHoveringBar && !openMenuMode) return;
+    if (detectedTabMedia.length === 0 && !iframePlayingInfo && !document.querySelector("video, audio, iframe")) return;
+    syncPersistentBar();
+  }, 1500);
 
   let lastHoverTs = 0;
   window.addEventListener(
     "mousemove",
     (e) => {
+      if (!nahrEnabled || (!IS_TOP && !document.fullscreenElement)) return;
       const now = Date.now();
-      if (now - lastHoverTs < 100) return;
+      if (now - lastHoverTs < 120) return;
       lastHoverTs = now;
 
-      if (location.href !== lastPageHref) {
-        lastPageHref = location.href;
-        dismissedUntilUrlChange = false;
-      }
+      resetOnPageChangeIfNeeded();
       if (dismissedUntilUrlChange || isHoveringBar || openMenuMode) return;
 
       if (document.fullscreenElement) {
@@ -779,6 +889,8 @@
         scheduleFullscreenFade();
         return;
       }
+
+      if (detectedTabMedia.length === 0 && !iframePlayingInfo && !document.querySelector("video, audio, iframe")) return;
 
       for (const c of findCandidatePlayers()) {
         const r = c.el.getBoundingClientRect();
@@ -798,6 +910,7 @@
 
   if (IS_YOUTUBE) {
     window.addEventListener("yt-navigate-finish", () => {
+      resetOnPageChangeIfNeeded();
       dismissedUntilUrlChange = false;
       closeQualityMenu();
       setTimeout(() => syncPersistentBar(), 350);
@@ -820,8 +933,13 @@
       .replace(/\s*[-|–]\s*(YouTube|Watch.*|Free.*)$/i, "")
       .trim();
     if (IS_YOUTUBE) {
-      const h1 = document.querySelector("ytd-watch-metadata h1 yt-formatted-string");
-      if (h1 && h1.textContent.trim()) t = h1.textContent.trim();
+      if (location.pathname === "/watch") {
+        const h1 = document.querySelector("ytd-watch-metadata h1 yt-formatted-string");
+        if (h1 && h1.textContent.trim()) t = h1.textContent.trim();
+      } else if (location.pathname.startsWith("/shorts/")) {
+        const sh = document.querySelector("ytd-reel-video-renderer[is-active] h2, ytd-reel-player-header-renderer h2");
+        if (sh && sh.textContent.trim()) t = sh.textContent.trim();
+      }
     } else {
       const h1 = document.querySelector("h1");
       if (h1 && h1.textContent.trim() && h1.textContent.trim().length < 120) {
@@ -873,7 +991,7 @@
       } else {
         try {
           const u = new URL(location.href);
-          if (u.pathname.startsWith("/shorts/")) targetUrl = u.origin + u.pathname;
+          if (u.pathname.startsWith("/shorts/") || u.pathname.startsWith("/live/")) targetUrl = u.origin + u.pathname;
           else if (u.searchParams.get("v")) targetUrl = `https://www.youtube.com/watch?v=${u.searchParams.get("v")}`;
         } catch {}
       }
@@ -901,8 +1019,12 @@
         : null;
 
     chrome.runtime.sendMessage({ type: "getTabMedia" }, (res) => {
-      const sniffed = (res && res.media) || detectedTabMedia || [];
-      const playingIframe = (res && res.playingIframe) || iframePlayingInfo;
+      const validRes = !chrome.runtime.lastError && res ? res : null;
+      const sniffed =
+        validRes && Array.isArray(validRes.media) && validRes.media.length > 0
+          ? validRes.media
+          : detectedTabMedia || [];
+      const playingIframe = (validRes && validRes.playingIframe) || iframePlayingInfo;
       const combined = [];
 
       for (const s of sniffed) {

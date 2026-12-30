@@ -15,7 +15,7 @@ let currentTab = null;
 let detectedMedia = [];
 
 function isYouTubeUrl(url) {
-  return /^https?:\/\/(www\.|m\.|music\.)?(youtube\.com\/(watch|shorts|playlist|embed)|youtu\.be\/)/i.test(url || "");
+  return /^https?:\/\/(www\.|m\.|music\.)?(youtube\.com\/(watch|shorts|playlist|embed|live)|youtu\.be\/)/i.test(url || "");
 }
 
 function isHttpTab(url) {
@@ -30,7 +30,7 @@ function getBadgeText(m) {
 }
 
 function renderDetectedQualities() {
-  qualityList.innerHTML = "";
+  qualityList.textContent = "";
   if (!detectedMedia || detectedMedia.length === 0) {
     qualityList.style.display = "none";
     return;
@@ -44,7 +44,17 @@ function renderDetectedQualities() {
   for (const item of detectedMedia) {
     const btn = document.createElement("button");
     btn.className = "q-btn";
-    btn.innerHTML = `<span class="q-badge">${getBadgeText(item)}</span><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${item.label || item.url}</span>`;
+
+    const badge = document.createElement("span");
+    badge.className = "q-badge";
+    badge.textContent = getBadgeText(item);
+
+    const lbl = document.createElement("span");
+    lbl.style.cssText = "flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+    lbl.textContent = String(item.label || item.url || "");
+
+    btn.appendChild(badge);
+    btn.appendChild(lbl);
     btn.addEventListener("click", () => {
       triggerDownload(false, item.url, item.height ? String(item.height) : null);
     });
@@ -54,7 +64,8 @@ function renderDetectedQualities() {
 }
 
 function updateUI(state) {
-  detectedMedia = state.detectedMedia || [];
+  if (!state) return;
+  detectedMedia = Array.isArray(state.detectedMedia) ? state.detectedMedia : [];
 
   if (!state.enabled) {
     dot.className = "status-dot dot-off";
@@ -110,19 +121,27 @@ function updateUI(state) {
   }
 }
 
-chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-  currentTab = tabs && tabs[0] ? tabs[0] : null;
+function refreshPopupState() {
   const tabId = currentTab ? currentTab.id : null;
   const tabUrl = currentTab ? currentTab.url : null;
-
   chrome.runtime.sendMessage({ type: "checkConnection", tabId, tabUrl }, (response) => {
-    if (response) updateUI(response);
+    if (chrome.runtime.lastError || !response) return;
+    updateUI(response);
   });
+}
+
+chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+  if (chrome.runtime.lastError) return;
+  currentTab = tabs && tabs[0] ? tabs[0] : null;
+  refreshPopupState();
 });
 
 toggleBtn.addEventListener("click", () => {
-  chrome.runtime.sendMessage({ type: "toggle" }, (response) => {
-    if (response) updateUI(response);
+  const tabId = currentTab ? currentTab.id : null;
+  const tabUrl = currentTab ? currentTab.url : null;
+  chrome.runtime.sendMessage({ type: "toggle", tabId, tabUrl }, (response) => {
+    if (chrome.runtime.lastError || !response) return;
+    updateUI(response);
   });
 });
 
@@ -130,14 +149,13 @@ if (siteModeBtn) {
   siteModeBtn.addEventListener("click", () => {
     if (!currentSiteHost) return;
     chrome.runtime.sendMessage({ type: "toggleSiteBrowserOnly", host: currentSiteHost }, (response) => {
-      if (response && response.ok) {
-        if (response.isBrowserOnlyHost) {
-          siteModeBtn.textContent = `Chrome Direct on ${currentSiteHost} (Switch to Nahr)`;
-          siteModeBtn.className = "btn btn-primary";
-        } else {
-          siteModeBtn.textContent = `Use Chrome Directly on ${currentSiteHost}`;
-          siteModeBtn.className = "btn btn-secondary";
-        }
+      if (chrome.runtime.lastError || !response || !response.ok) return;
+      if (response.isBrowserOnlyHost) {
+        siteModeBtn.textContent = `Chrome Direct on ${currentSiteHost} (Switch to Nahr)`;
+        siteModeBtn.className = "btn btn-primary";
+      } else {
+        siteModeBtn.textContent = `Use Chrome Directly on ${currentSiteHost}`;
+        siteModeBtn.className = "btn btn-secondary";
       }
     });
   });
@@ -146,11 +164,31 @@ if (siteModeBtn) {
 if (bypassBtn) {
   bypassBtn.addEventListener("click", () => {
     chrome.runtime.sendMessage({ type: "bypassTemporary", ms: 30000 }, (response) => {
-      if (response && response.ok) {
-        bypassBtn.textContent = `Browser Download Active (${response.bypassSecondsLeft || 30}s)`;
-      }
+      if (chrome.runtime.lastError || !response || !response.ok) return;
+      bypassBtn.textContent = `Browser Download Active (${response.bypassSecondsLeft || 30}s)`;
     });
   });
+}
+
+function normalizeYouTubeUrl(rawUrl, isPlaylist) {
+  try {
+    const u = new URL(rawUrl);
+    if (isPlaylist) {
+      const listId = u.searchParams.get("list");
+      if (listId) return `https://www.youtube.com/playlist?list=${encodeURIComponent(listId)}`;
+      return rawUrl;
+    }
+    if (u.hostname.endsWith("youtu.be")) {
+      const id = u.pathname.replace(/^\/+/, "").split("/")[0];
+      if (id) return `https://www.youtube.com/watch?v=${encodeURIComponent(id)}`;
+    }
+    if (u.pathname.startsWith("/shorts/") || u.pathname.startsWith("/live/") || u.pathname.startsWith("/embed/")) {
+      return `https://www.youtube.com${u.pathname}`;
+    }
+    const vid = u.searchParams.get("v");
+    if (vid) return `https://www.youtube.com/watch?v=${encodeURIComponent(vid)}`;
+  } catch {}
+  return rawUrl;
 }
 
 function triggerDownload(preferAudio, selectedQualityUrl = null, preferredQualityKey = null) {
@@ -162,7 +200,7 @@ function triggerDownload(preferAudio, selectedQualityUrl = null, preferredQualit
   let payload;
   if (yt) {
     payload = {
-      url: currentTab.url,
+      url: normalizeYouTubeUrl(currentTab.url, isPlaylist),
       pageUrl: currentTab.url,
       pageTitle: cleanTitle,
       referrer: currentTab.url,
@@ -198,7 +236,12 @@ function triggerDownload(preferAudio, selectedQualityUrl = null, preferredQualit
     };
   }
 
-  chrome.runtime.sendMessage({ type: "downloadWithNahr", tabId: currentTab.id, payload }, () => {
+  chrome.runtime.sendMessage({ type: "downloadWithNahr", tabId: currentTab.id, payload }, (resp) => {
+    if (chrome.runtime.lastError || !resp || !resp.ok) {
+      dot.className = "status-dot dot-off";
+      statusText.textContent = (resp && resp.error) || "Open Nahr app first";
+      return;
+    }
     window.close();
   });
 }

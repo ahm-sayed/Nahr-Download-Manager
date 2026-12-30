@@ -17,9 +17,17 @@ public sealed record YouTubeFormat(
     string? AudioDirectUrl = null,
     long? AudioSizeApprox = null,
     string? UserAgent = null,
-    int? AudioBitrateKbps = null)
+    int? AudioBitrateKbps = null,
+    bool IsDefaultAudio = true,
+    IReadOnlyDictionary<string, string>? HttpHeaders = null)
 {
     public bool NeedsAudioMerge => HasVideo && !HasAudio && !string.IsNullOrWhiteSpace(AudioDirectUrl);
+
+    /// <summary>
+    /// Normalized resolution class in "p" (e.g. 1080 for both landscape 1920x1080 and portrait 1080x1920 Shorts).
+    /// </summary>
+    public int? ResolutionP =>
+        Height is > 0 && Width is > 0 ? Math.Min(Width.Value, Height.Value) : Height;
 
     public long? TotalEstimatedBytes =>
         FileSizeApprox is > 0
@@ -35,9 +43,10 @@ public sealed record YouTubeFormat(
         get
         {
             string head;
-            if (HasVideo && Height is > 0)
+            if (HasVideo && ResolutionP is > 0)
             {
-                var badge = Height.Value switch
+                var p = ResolutionP.Value;
+                var badge = p switch
                 {
                     >= 2160 => " 4K",
                     >= 1440 => " 2K",
@@ -45,7 +54,7 @@ public sealed record YouTubeFormat(
                     720 => " HD",
                     _ => "",
                 };
-                head = $"{Height.Value}p{badge}";
+                head = $"{p}p{badge}";
             }
             else if (!HasVideo && HasAudio)
             {

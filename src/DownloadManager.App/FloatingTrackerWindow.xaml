@@ -16,6 +16,7 @@
         TextOptions.TextFormattingMode="Ideal"
         TextOptions.TextRenderingMode="Auto"
         FontFamily="Segoe UI"
+        FlowDirection="{Binding IsRtl, Converter={StaticResource RtlToFlow}}"
         MouseLeftButtonDown="OnMouseLeftButtonDown"
         MouseDoubleClick="OnMouseDoubleClick">
 
@@ -71,7 +72,8 @@
                                 Content="&#xE8A7;" Command="{Binding OpenActiveProgressCommand}"
                                 ToolTip="{Binding [act_progress_win], Source={StaticResource Loc}}"/>
                         <Button Style="{StaticResource IconButton}" Width="28" Height="28" FontSize="11"
-                                Content="&#xE921;" Click="OnCollapseToMini" ToolTip="Mini Icon"/>
+                                Content="&#xE921;" Click="OnCollapseToMini"
+                                ToolTip="{Binding [tracker_mini_tip], Source={StaticResource Loc}}"/>
                     </StackPanel>
                 </Grid>
             </Border>

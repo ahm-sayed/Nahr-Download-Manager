@@ -15,7 +15,26 @@
   const origFetch = typeof window.fetch === "function" ? window.fetch.bind(window) : null;
   const reportedUrls = new Set();
   const probedSiblingBases = new Set();
+  const probingUrls = new Set();
   const history = [];
+  let lastPageKey = location.origin + location.pathname + location.search;
+
+  const POST_ORIGIN = location.origin && location.origin !== "null" ? location.origin : "*";
+  const SIGNED_QUERY_RX = /[?&](token|sig|signature|expires|hdnts|policy|auth|x-amz-signature)=/i;
+
+  function resetIfPageChanged() {
+    const key = location.origin + location.pathname + location.search;
+    if (key !== lastPageKey) {
+      lastPageKey = key;
+      reportedUrls.clear();
+      probedSiblingBases.clear();
+      history.length = 0;
+    }
+    if (reportedUrls.size > 300) reportedUrls.clear();
+    if (probedSiblingBases.size > 150) probedSiblingBases.clear();
+  }
+
+  window.addEventListener("popstate", resetIfPageChanged);
 
   const RES_TOKEN_RX = /(?<=[\/_\-\.\?=])(2160|1440|1080|720|576|540|480|360|240)(p)?(?=[\/_\-\.\?&]|$)/gi;
   const ATTR_RX = /([A-Z0-9\-]+)=(?:"([^"]*)"|([^,\s]*))/gi;
@@ -152,19 +171,22 @@
   }
 
   function broadcastPayload(payload) {
+    resetIfPageChanged();
     history.push(payload);
     if (history.length > 40) history.shift();
     try {
-      window.postMessage(payload, "*");
+      window.postMessage(payload, POST_ORIGIN);
     } catch {}
   }
 
-  // Replay buffered streams whenever content.js asks for them
+  // Replay buffered streams whenever content.js asks for them (strictly same-window origin check)
   window.addEventListener("message", (e) => {
+    if (e.source !== window) return;
     if (e.data && e.data.__nahrRequestStreams) {
+      resetIfPageChanged();
       for (const item of history) {
         try {
-          window.postMessage(item, "*");
+          window.postMessage(item, POST_ORIGIN);
         } catch {}
       }
     }
@@ -172,28 +194,47 @@
 
   async function tryProbeSiblingsFromMainWorld(singleAbsUrl, selfHeight, durSec) {
     if (!origFetch || !selfHeight) return;
-    const matches = [...singleAbsUrl.matchAll(RES_TOKEN_RX)];
+    // Never send speculative sibling probes against signed/tokenized URLs (would 403/404 and risk WAF bans).
+    if (SIGNED_QUERY_RX.test(singleAbsUrl)) return;
+
+    let parsed;
+    try {
+      parsed = new URL(singleAbsUrl);
+    } catch {
+      return;
+    }
+
+    // Restrict resolution token replacement strictly to pathname (never query strings like ?id=720).
+    const path = parsed.pathname;
+    const matches = [...path.matchAll(RES_TOKEN_RX)];
     if (matches.length === 0) return;
 
-    let tokenMatch = matches[matches.length - 1];
+    let tokenMatch = null;
     for (const m of matches) {
       if (m[2]) tokenMatch = m;
     }
+    if (!tokenMatch) return; // Require explicit 'p' suffix (e.g. 720p/1080p) for safe sibling probing
 
     const tokenIdx = tokenMatch.index;
     const tokenStr = tokenMatch[0];
-    const hasPSuffix = Boolean(tokenMatch[2]);
-    const baseKey = singleAbsUrl.slice(0, tokenIdx);
+    const basePath = path.slice(0, tokenIdx);
+    const baseKey = parsed.origin + basePath;
     if (probedSiblingBases.has(baseKey)) return;
     probedSiblingBases.add(baseKey);
 
+    const markProbing = (u) => {
+      probingUrls.add(u);
+      setTimeout(() => probingUrls.delete(u), 8000);
+    };
+
     // 1. Check parent master.m3u8 / playlist.m3u8
-    const lastSlash = baseKey.lastIndexOf("/");
-    if (lastSlash > 8) {
-      const parentDir = baseKey.slice(0, lastSlash + 1);
+    const lastSlash = basePath.lastIndexOf("/");
+    if (lastSlash >= 0) {
+      const parentDir = parsed.origin + basePath.slice(0, lastSlash + 1);
       for (const masterName of ["master.m3u8", "playlist.m3u8", "index.m3u8"]) {
-        const candidateMaster = parentDir + masterName;
+        const candidateMaster = parentDir + masterName + parsed.search;
         if (candidateMaster === singleAbsUrl) continue;
+        markProbing(candidateMaster);
         try {
           const resp = await origFetch(candidateMaster, { method: "GET", credentials: "omit" });
           if (resp && resp.ok) {
@@ -210,9 +251,10 @@
     // 2. Probe sibling resolution paths in parallel (e.g. /1080p/ -> /720p/, /480p/, /360p/)
     await Promise.all(
       STANDARD_HEIGHTS.filter((h) => h !== selfHeight).map(async (h) => {
-        const rep = hasPSuffix ? `${h}p` : `${h}`;
-        const siblingUrl = singleAbsUrl.slice(0, tokenIdx) + rep + singleAbsUrl.slice(tokenIdx + tokenStr.length);
+        const siblingPath = path.slice(0, tokenIdx) + `${h}p` + path.slice(tokenIdx + tokenStr.length);
+        const siblingUrl = parsed.origin + siblingPath + parsed.search;
         if (reportedUrls.has(siblingUrl)) return;
+        markProbing(siblingUrl);
         try {
           const resp = await origFetch(siblingUrl, { method: "GET" });
           if (resp && resp.ok) {
@@ -312,15 +354,20 @@
     } catch {}
   }
 
-  // 1. Passive PerformanceObserver for fetch()/.m3u8 URLs (does NOT monkey-patch window.fetch,
-  // so page fetch errors and unhandled rejections never blame Nahr in chrome://extensions).
+  // 1. Passive PerformanceObserver for fetch()/.m3u8 URLs (ignores non-2xx and our own sibling probes)
   try {
     if (typeof PerformanceObserver === "function") {
       const obs = new PerformanceObserver((list) => {
         try {
+          resetIfPageChanged();
           for (const entry of list.getEntries()) {
             const name = entry && entry.name;
-            if (name && /\.m3u8(\?|#|$)/i.test(name)) {
+            if (!name || probingUrls.has(name)) continue;
+            if (typeof entry.responseStatus === "number" && entry.responseStatus > 0 &&
+                (entry.responseStatus < 200 || entry.responseStatus >= 300)) {
+              continue;
+            }
+            if (/\.m3u8(\?|#|$)/i.test(name)) {
               notifyStream(name, "");
             }
           }
@@ -330,22 +377,28 @@
     }
   } catch {}
 
-  // 2. Passive XMLHttpRequest.open listener (used by hls.js & JWPlayer) without patching XHR.send,
-  // so blocked local/chrome:// probes or network failures never put page-hook.js on the stack.
+  // 2. Passive XMLHttpRequest.open listener (used by hls.js & JWPlayer) without patching XHR.send
   const NON_STREAM_URL_RX = /^(chrome|chrome-extension|moz-extension|data|blob|about|javascript|file):/i;
   const STATIC_ASSET_RX = /\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|css|map)(\?|#|$)/i;
+  const SCAN_CT_RX = /(json|javascript|mpegurl|m3u)/i;
   const origOpen = XMLHttpRequest.prototype.open;
 
   function onXhrLoad() {
     try {
+      resetIfPageChanged();
+      if (this.status && (this.status < 200 || this.status >= 300)) return;
       const finalUrl = this.responseURL || this.__nahrReqUrl || "";
       if (!finalUrl || NON_STREAM_URL_RX.test(finalUrl)) return;
       if (this.responseType === "" || this.responseType === "text") {
-        const txt = typeof this.responseText === "string" ? this.responseText.slice(0, 32768) : "";
-        if (txt.slice(0, 512).includes("#EXTM3U")) {
-          notifyStream(finalUrl, txt);
-        } else if (txt.includes(".m3u8")) {
-          scanJsonForStreams(txt);
+        const raw = typeof this.responseText === "string" ? this.responseText : "";
+        const head = raw.slice(0, 512).replace(/^\uFEFF/, "");
+        if (head.includes("#EXTM3U")) {
+          notifyStream(finalUrl, raw.slice(0, 300000));
+        } else if (raw.length <= 300000 && raw.includes(".m3u8")) {
+          const ct = (this.getResponseHeader && this.getResponseHeader("content-type")) || "";
+          if (SCAN_CT_RX.test(ct)) {
+            scanJsonForStreams(raw);
+          }
         }
       } else if (/\.m3u8(\?|#|$)/i.test(finalUrl)) {
         notifyStream(finalUrl, "");
@@ -355,6 +408,8 @@
 
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
     try {
+      this.removeEventListener("load", onXhrLoad);
+      this.__nahrReqUrl = "";
       const urlStr = typeof url === "string" ? url : String(url || "");
       if (urlStr && !NON_STREAM_URL_RX.test(urlStr) && !STATIC_ASSET_RX.test(urlStr)) {
         this.__nahrReqUrl = urlStr;

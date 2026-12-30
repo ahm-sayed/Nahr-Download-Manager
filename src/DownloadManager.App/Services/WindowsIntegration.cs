@@ -35,6 +35,8 @@ public static partial class WindowsIntegration
 
     private static readonly object SyncGate = new();
     private static readonly HashSet<string> KnownOrigins = new(StringComparer.OrdinalIgnoreCase);
+    private static bool _initialDiscoveryDone;
+    private static string? _registeredExePath;
 
     [GeneratedRegex("^[a-p]{32}$", RegexOptions.Compiled)]
     private static partial Regex ChromiumExtensionIdRegex();
@@ -104,29 +106,50 @@ public static partial class WindowsIntegration
                 var chromiumManifestPath = Path.Combine(hostDir, NativeHostName + ".json");
                 var firefoxManifestPath = Path.Combine(hostDir, NativeHostName + ".firefox.json");
 
-                var origins = new HashSet<string>(KnownOrigins, StringComparer.OrdinalIgnoreCase);
-                LoadExistingAllowedOrigins(chromiumManifestPath, origins);
-                DiscoverInstalledChromiumExtensionOrigins(origins);
-
+                // Fast path: once initial browser discovery has run for this exe path, return immediately
+                // if all newly observed origins are already registered (avoids re-parsing multi-MB Preferences on every /ping).
+                var normalizedAdditional = new List<string>();
                 if (additionalOrigins is not null)
                 {
                     foreach (var raw in additionalOrigins)
                     {
                         var normalized = NormalizeChromiumOrigin(raw);
-                        if (normalized is not null) origins.Add(normalized);
+                        if (normalized is not null) normalizedAdditional.Add(normalized);
                     }
                 }
 
+                if (_initialDiscoveryDone &&
+                    string.Equals(_registeredExePath, exePath, StringComparison.OrdinalIgnoreCase) &&
+                    normalizedAdditional.All(o => KnownOrigins.Contains(o)) &&
+                    File.Exists(firefoxManifestPath) &&
+                    (KnownOrigins.Count == 0 || File.Exists(chromiumManifestPath)))
+                {
+                    return;
+                }
+
+                var origins = new HashSet<string>(KnownOrigins, StringComparer.OrdinalIgnoreCase);
+                if (!_initialDiscoveryDone)
+                {
+                    LoadExistingAllowedOrigins(chromiumManifestPath, origins);
+                    DiscoverInstalledChromiumExtensionOrigins(origins);
+                    _initialDiscoveryDone = true;
+                }
+
+                foreach (var normalized in normalizedAdditional)
+                    origins.Add(normalized);
+
                 // Avoid rewriting disk & registry if nothing changed after initial registration
-                var hadAll = origins.Count > 0 && KnownOrigins.Count == origins.Count && origins.IsSubsetOf(KnownOrigins);
+                var hadAll = string.Equals(_registeredExePath, exePath, StringComparison.OrdinalIgnoreCase) &&
+                             origins.Count > 0 && KnownOrigins.Count == origins.Count && origins.IsSubsetOf(KnownOrigins);
                 if (hadAll && File.Exists(chromiumManifestPath) && File.Exists(firefoxManifestPath))
                     return;
 
                 foreach (var o in origins) KnownOrigins.Add(o);
+                _registeredExePath = exePath;
 
                 var jsonOpts = new JsonSerializerOptions { WriteIndented = true };
 
-                // Write Chromium manifest (Chrome / Edge / Brave / Chromium)
+                // Write Chromium manifest atomically (Chrome / Edge / Brave / Chromium)
                 if (origins.Count > 0)
                 {
                     var chromiumManifest = new
@@ -137,7 +160,7 @@ public static partial class WindowsIntegration
                         type = "stdio",
                         allowed_origins = origins.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray(),
                     };
-                    File.WriteAllText(chromiumManifestPath, JsonSerializer.Serialize(chromiumManifest, jsonOpts), new UTF8Encoding(false));
+                    WriteFileAtomically(chromiumManifestPath, JsonSerializer.Serialize(chromiumManifest, jsonOpts));
 
                     foreach (var regPath in ChromiumNativeHostRegistryPaths)
                     {
@@ -150,7 +173,7 @@ public static partial class WindowsIntegration
                     }
                 }
 
-                // Write Firefox manifest
+                // Write Firefox manifest atomically
                 var firefoxManifest = new
                 {
                     name = NativeHostName,
@@ -159,7 +182,7 @@ public static partial class WindowsIntegration
                     type = "stdio",
                     allowed_extensions = new[] { FirefoxExtensionId },
                 };
-                File.WriteAllText(firefoxManifestPath, JsonSerializer.Serialize(firefoxManifest, jsonOpts), new UTF8Encoding(false));
+                WriteFileAtomically(firefoxManifestPath, JsonSerializer.Serialize(firefoxManifest, jsonOpts));
 
                 try
                 {
@@ -173,6 +196,13 @@ public static partial class WindowsIntegration
         {
             // Best-effort integration; never crash the app.
         }
+    }
+
+    private static void WriteFileAtomically(string path, string content)
+    {
+        var tmp = path + ".tmp";
+        File.WriteAllText(tmp, content, new UTF8Encoding(false));
+        File.Move(tmp, path, overwrite: true);
     }
 
     /// <summary>
@@ -215,7 +245,7 @@ public static partial class WindowsIntegration
                         WorkingDirectory = Path.GetDirectoryName(exePath) ?? "",
                         UseShellExecute = true,
                     };
-                    Process.Start(psi);
+                    using var launchedProc = Process.Start(psi);
                     launched = true;
 
                     // Wait up to 8 seconds for Nahr's HTTP ExtensionServer to become ready
